@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Nathan Gentil
 """
-Ratrun scheduler v0.4: deadline-priced background compute, plus a free-tier
+Ratrun scheduler v0.5: deadline-priced background compute, plus a free-tier
 scheduler for CI jobs on GitHub, CircleCI and Google Cloud Build (cloud.py).
 
 Runs on any x86-64 box (FastAPI + uvicorn + SQLite).
@@ -49,7 +49,7 @@ from cloud import Cloud
 from providers import PROVIDERS, ProviderError
 from watch import AI_KINDS, AIError, Watcher
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 ADMIN_TOKEN = os.environ.get("RATRUN_ADMIN_TOKEN", "")
 DB_PATH = os.environ.get("RATRUN_DB", "ratrun.db")
 LEASE_GRACE_S = int(os.environ.get("RATRUN_LEASE_GRACE", "120"))     # past timeout before a lease expires
@@ -455,6 +455,11 @@ def explain(exc: Exception):
     raise HTTPException(400, str(exc))
 
 
+def need_token():
+    if not ADMIN_TOKEN:
+        raise HTTPException(400, "Set RATRUN_ADMIN_TOKEN before saving any keys")
+
+
 class LoginIn(BaseModel):
     token: str
 
@@ -495,17 +500,53 @@ class SettingsIn(BaseModel):
     ai_cap: Optional[float] = Field(None, ge=0, le=1000)
 
 
+class Pairing:
+    """One short code at a time: works once, for 15 minutes, with 5 tries."""
+    def __init__(self):
+        self.lock, self.code, self.until, self.tries = threading.Lock(), "", 0.0, 0
+
+    def new(self) -> str:
+        with self.lock:
+            self.code, self.until, self.tries = f"{secrets.randbelow(10**8):08d}", time.time() + 900, 5
+            return self.code
+
+    def use(self, given: str) -> bool:
+        with self.lock:
+            if not self.code or time.time() > self.until:
+                return False
+            ok = secrets.compare_digest(re.sub(r"[\s-]", "", given).encode(), self.code.encode())
+            self.tries -= 1
+            if ok or self.tries <= 0:
+                self.code = ""
+            return ok
+
+
+pairing = Pairing()
+
+
+@app.get("/hello", include_in_schema=False)
+def hello():
+    """Lets the phone app find this server on the Wi-Fi."""
+    return {"ratrun": VERSION}
+
+
+@app.post("/api/pair", dependencies=[Depends(admin), Depends(need_token)], tags=["cloud"])
+def new_code():
+    return {"code": pairing.new(), "minutes": 15}
+
+
 @app.post("/login", include_in_schema=False)
 def login(body: LoginIn, request: Request):
-    if ADMIN_TOKEN and not secrets.compare_digest(body.token.strip().encode(), ADMIN_TOKEN.encode()):
+    given = body.token.strip()
+    if ADMIN_TOKEN and not secrets.compare_digest(given.encode(), ADMIN_TOKEN.encode()) and not pairing.use(given):
         time.sleep(1)
-        raise HTTPException(401, "That isn't the admin token")
+        raise HTTPException(401, "That code is wrong or has run out. Get a new one with: sudo ratrun pair")
     return signed_in(JSONResponse({"ok": True}), request)
 
 
 def signed_in(resp, request: Request):
     if ADMIN_TOKEN:
-        resp.set_cookie("ratrun_session", session_value(), max_age=90 * 86400, httponly=True, samesite="strict",
+        resp.set_cookie("ratrun_session", session_value(), max_age=400 * 86400, httponly=True, samesite="strict",
                         secure=request.url.scheme == "https")
     return resp
 
@@ -672,11 +713,6 @@ def cloud_providers():
                    "using": ai and {k: ai[k] for k in ("kind", "fast", "strong")},
                    "spent": round(watcher.ai.spent(), 4), "cap": watcher.ai.cap()},
             "ntfy": cloud.get("ntfy", ""), "public_url": cloud.get("public_url", "")}
-
-
-def need_token():
-    if not ADMIN_TOKEN:
-        raise HTTPException(400, "Set RATRUN_ADMIN_TOKEN before saving any keys")
 
 
 def need_provider(pid: str):

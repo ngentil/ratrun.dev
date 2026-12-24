@@ -10,6 +10,8 @@ ratrun: admin command-line client (runs anywhere; stdlib only).
     ratrun status             ratrun quote --hours 168 --cpu 3600
     ratrun worker add <name>  ratrun worker rm <name>
 
+On the server machine: sudo ratrun pair          code for signing in on your phone
+
 Free-tier jobs (GitHub, CircleCI, Google Cloud Build):
     ratrun init                                   run inside a repo, then commit and push
     ratrun run owner/repo "./gradlew assembleDebug" --image IMAGE [--minutes 30] [--on-push] [--batch]
@@ -27,6 +29,12 @@ import urllib.request
 
 SERVER = os.environ.get("RATRUN_SERVER", "http://127.0.0.1:8700").rstrip("/")
 TOKEN = os.environ.get("RATRUN_ADMIN_TOKEN", "")
+if not TOKEN and "RATRUN_SERVER" not in os.environ:      # on the server itself, sudo is enough
+    try:
+        with open("/etc/ratrun/server.env") as env:
+            TOKEN = next((x.split("=", 1)[1].strip() for x in env if x.startswith("RATRUN_ADMIN_TOKEN=")), "")
+    except OSError:
+        pass
 
 
 def call(method, path, body=None):
@@ -93,9 +101,13 @@ def main():
     r.add_argument("--batch", action="store_true", help="not building or testing the repo; never sent to GitHub")
     sub.add_parser("now", help="running and waiting jobs")
     sub.add_parser("log").add_argument("id")
+    sub.add_parser("pair", help="get a code for signing in on your phone")
     a = ap.parse_args()
 
-    if a.cmd == "init":
+    if a.cmd == "pair":
+        c = call("POST", "/api/pair")
+        print(f"Code: {c['code'][:4]} {c['code'][4:]}  (works once, for {c['minutes']} minutes)")
+    elif a.cmd == "init":
         if not os.path.isdir(".git"):
             sys.exit("run this in the top folder of a git repo")
         for name, path in (("ratrun.yml", ".github/workflows/ratrun.yml"), ("circleci.yml", ".circleci/config.yml")):

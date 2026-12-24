@@ -1,0 +1,2 @@
+First version: see what's running, waiting and finished, and connect your providers.
+Finds your Ratrun server on the Wi-Fi by itself.

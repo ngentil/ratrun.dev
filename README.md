@@ -4,7 +4,7 @@
 
 **Run your builds on whichever provider has free minutes left.** Connect GitHub Actions, CircleCI and Google Cloud Build once. Ratrun tracks what's left on each free plan, sends every job to one with room, and holds jobs back rather than going past the free limit.
 
-> **Status: new and lightly tested.** Version 0.4 passes its tests against simulated providers. It hasn't been proven against real accounts yet, so start with small jobs and check each provider's own usage page.
+> **Status: new and lightly tested.** Version 0.5 passes its tests against simulated providers. It hasn't been proven against real accounts yet, so start with small jobs and check each provider's own usage page.
 
 ## What you see
 
@@ -64,31 +64,36 @@ Once a day, Ratrun reads each provider's pricing, limits, terms and docs pages. 
 
 ## Set it up
 
-**1. Start the server** on any x86-64 Linux box:
+**1. Install the server** on a Linux machine that stays on:
 
 ```sh
-sudo ./install.sh server              # prints your admin token
+curl -fsSL https://raw.githubusercontent.com/ngentil/ratrun.dev/main/get.sh | sudo sh
 ```
 
-Open `http://<that box>:8700` and sign in with the token. Keep it on a private network such as Tailscale, or put HTTPS in front of it.
+It prints an address and a code. Run the same command again any time to update. It needs systemd and Python 3.9 or newer.
+
+**Then get the app.** Download `Ratrun.apk` from [Releases](https://github.com/ngentil/ratrun.dev/releases), or use the address in any browser. On the same Wi-Fi, the app finds the server by itself. Enter the code and you're in. For another code, run `sudo ratrun pair`.
+
+The connection to your phone isn't encrypted by itself, so only use it on a network you trust. Away from home, use [Tailscale](https://tailscale.com), which also encrypts it. Don't open port 8700 to the internet.
 
 **2. Connect providers.** On the Providers screen, tap **Connect**. Each one lists exactly what to tick.
 
 **3. Add Ratrun to a repo.** In the repo's folder:
 
 ```sh
-export RATRUN_SERVER=http://<that box>:8700 RATRUN_ADMIN_TOKEN=<token>
 ratrun init
 ```
+
+That works on the server machine. On another computer, copy `cli/ratrun.py` over and set `RATRUN_SERVER` first. Commands that run jobs also need `RATRUN_ADMIN_TOKEN`, which is in `/etc/ratrun/server.env`. On the server, just put `sudo` in front instead.
 
 This adds `.github/workflows/ratrun.yml` and `.circleci/config.yml`. Commit and push them to the default branch. Google needs neither file. If the repo already has a CircleCI config, `init` leaves it alone, and you'll need to merge in [the template](server/templates/circleci.yml).
 
 **4. Run something**, from the app's **New job** button or the command line:
 
 ```sh
-ratrun run owner/repo "./gradlew assembleDebug" --image <image with the Android SDK> --minutes 30 --on-push
-ratrun now
-ratrun log <id>
+sudo ratrun run owner/repo "./gradlew assembleDebug" --image <image with the Android SDK> --minutes 30 --on-push
+sudo ratrun now
+sudo ratrun log <id>
 ```
 
 Commands can be up to 500 characters, so put longer ones in a script in your repo. Files saved to `$RATRUN_OUT` are kept for a week or more: as artifacts on GitHub and CircleCI, or in a `<project>-ratrun` storage bucket on Google.
@@ -114,10 +119,10 @@ Some changes are only announced by email. Paste one in with **Check an email**, 
 Ratrun also runs jobs on hardware you own. This is the original part of the project, built for tiny 4G LTE sticks. It runs plain shell commands on anything with Python 3.8+, always taking the job due soonest.
 
 ```sh
-ratrun worker add box1                                      # prints that machine's token, once
+sudo ratrun worker add box1                                  # prints that machine's token, once
 sudo ./install.sh worker http://<server>:8700 rrw_xxxxx     # on the machine itself
-ratrun submit 'python3 job.py' --hours 168 --count 50       # finish within a week
-ratrun status
+sudo ratrun submit 'python3 job.py' --hours 168 --count 50       # finish within a week
+sudo ratrun status
 ```
 
 These jobs show up in Now and History too, with machine details at `/fleet`. For now the two kinds of job are separate: repo jobs don't fall back to your own machines.

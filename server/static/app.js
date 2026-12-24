@@ -216,10 +216,14 @@ async function openJob(j) {
 
 function login() {
   clearTimeout(timer); $('#tabs').hidden = $('#new').hidden = true; if (dlg.open) dlg.close();
-  const i = el('input', { type: 'password', id: 'tok', autocomplete: 'current-password', required: true });
+  const i = el('input', { id: 'tok', autocomplete: 'off', inputMode: 'numeric', required: true });
+  const lab = el('label', { htmlFor: 'tok' }, 'Code'), help = el('p', { className: 'soft' }, 'To get a code, run this on the Linux machine: sudo ratrun pair');
+  const swap = btn('Use the admin token', () => { i.type = 'password'; i.inputMode = 'text'; i.value = ''; lab.textContent = 'Admin token'; help.hidden = swap.hidden = true; i.focus(); });
   main.replaceChildren(el('form', { onsubmit: e => { e.preventDefault(); act(e.target.querySelector('button'), async () => { await api('POST', '/login', { token: i.value }); show(); }); } },
-    el('label', { htmlFor: 'tok' }, 'Admin token'), i, el('div', { className: 'row' }, el('button', { className: 'primary' }, 'Sign in'))));
+    lab, i, help, el('div', { className: 'row' }, el('button', { type: 'submit', className: 'primary' }, 'Sign in'), swap)));
 }
+// The Android back button asks this first. True means it was dealt with here.
+window.ratrunBack = () => { if (dlg.open) { dlg.close(); return true; } if (tab !== 'now') { go('now'); return true; } return false; };
 function go(t) { tab = t; show(); }
 async function show() {
   clearTimeout(timer); const mine = ++seq;

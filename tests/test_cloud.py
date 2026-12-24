@@ -378,3 +378,15 @@ def test_private_usage_stays_evenly_split(w):
                (pid, time.time() - 600, time.time() + 1, 10 * w.app.PROVIDERS[pid].units_per_min, i))
     shares = [w.c.used_now(r) / r["max_units"] for r in w.c.rows().values()]
     assert max(shares) - min(shares) < 0.01 and min(shares) > 0.05
+
+
+def test_pairing_code_works_once_and_stops_guessing(w):
+    code = lambda: w.http.post("/api/pair", headers=w.h).json()["code"]
+    w.app.time = type("T", (), {"time": staticmethod(time.time), "sleep": staticmethod(lambda s: None)})
+    go = lambda t: w.http.post("/login", json={"token": t}).status_code
+    c = code(); assert go(c[:4] + " " + c[4:]) == 200 and w.http.get("/api/cloud/now").status_code == 200
+    w.http.cookies.clear(); assert go(c) == 401
+    c = code(); bad = "0" * 8 if c != "0" * 8 else "1" * 8
+    assert [go(bad) for _ in range(5)] == [401] * 5 and go(c) == 401
+    w.http.cookies.clear(); assert w.http.post("/api/pair").status_code == 401 and "ratrun" in w.http.get("/hello").json()
+    assert go("") == 401

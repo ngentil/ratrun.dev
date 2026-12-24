@@ -4,6 +4,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+User=ratrun
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 EnvironmentFile=/etc/ratrun/server.env
 WorkingDirectory=/opt/ratrun/server
 ExecStart=/opt/ratrun/venv/bin/uvicorn app:app --host 0.0.0.0 --port 8700 --proxy-headers

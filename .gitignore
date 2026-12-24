@@ -8,3 +8,8 @@ venv/
 *.env
 *.key
 .pytest_cache/
+.gradle/
+build/
+local.properties
+signing/
+*.keystore
