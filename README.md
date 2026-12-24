@@ -4,7 +4,7 @@
 
 **Run your builds on whichever provider has free minutes left.** Connect GitHub Actions, CircleCI and Google Cloud Build once. Ratrun tracks what's left on each free plan, sends every job to one with room, and holds jobs back rather than going past the free limit.
 
-> **Status: new and lightly tested.** Version 0.5 passes its tests against simulated providers. It hasn't been proven against real accounts yet, so start with small jobs and check each provider's own usage page.
+> **Status: new and lightly tested.** Version 0.6 passes its tests against simulated providers. It hasn't been proven against real accounts yet, so start with small jobs and check each provider's own usage page.
 
 ## What you see
 
@@ -26,7 +26,7 @@ Checked in December 2026. Public repos are free on GitHub's standard machines, s
 
 Tick **Build on every push** when you make a job. After that, you just push:
 
-1. Ratrun checks GitHub for new commits about once a minute. This uses no build minutes, and your server doesn't need to be reachable from the internet.
+1. Ratrun checks GitHub for new commits about once a minute while the app is open, or about every 15 minutes when it's closed. A server checks every minute, always. This uses no build minutes.
 2. **Public repo:** it builds on GitHub, for free.
 3. **Private repo:** it builds on whichever provider has the most room, and the minutes are counted against that repo.
 4. If you push again before it finishes, the older build is stopped to save minutes.
@@ -62,35 +62,37 @@ Once a day, Ratrun reads each provider's pricing, limits, terms and docs pages. 
 - AI spending has a monthly budget, $2 unless you change it. Costs are estimates.
 - It can still get legal wording wrong. It isn't legal advice.
 
-## Set it up
+## Set it up on your phone
 
-**1. Install the server** on a Linux machine that stays on:
+You only need an Android phone. There's no server and no computer.
+
+1. **Get the app.** Download `Ratrun.apk` from [Releases](https://github.com/ngentil/ratrun.dev/releases).
+2. **Connect GitHub.** Go to **Providers → Connect**. Each provider lists exactly what to tick.
+3. **Make a job.** Tap **New job**, pick a repo and type its build command. Tick **Build on every push** if you want that.
+4. **Set up the repo, once.** If the repo needs a file, Ratrun opens it on GitHub ready to commit.
+
+The builds run on the providers, so your phone does very little work. While the app is open, Ratrun checks for pushes about once a minute. When it's closed, Android lets it check about every 15 minutes, and some phones stretch that out unless you allow the app to run in the background.
+
+Your keys are encrypted in the app's private storage and only sent to the provider they belong to. Uninstalling the app deletes them.
+
+## Or use a server
+
+A server notices pushes within a minute, even with your phone off. Run this on a Linux machine that stays on:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ngentil/ratrun.dev/main/get.sh | sudo sh
 ```
 
-It prints an address and a code. Run the same command again any time to update. It needs systemd and Python 3.9 or newer.
-
-**Then get the app.** Download `Ratrun.apk` from [Releases](https://github.com/ngentil/ratrun.dev/releases), or use the address in any browser. On the same Wi-Fi, the app finds the server by itself. Enter the code and you're in. For another code, run `sudo ratrun pair`.
+It prints an address and a code. In the app, go to **Providers → Use a server instead**. On the same Wi-Fi, the app finds the server by itself. The address also works in any browser. Run the same command again to update, or `sudo ratrun pair` for another code. It needs systemd and Python 3.9 or newer.
 
 The connection to your phone isn't encrypted by itself, so only use it on a network you trust. Away from home, use [Tailscale](https://tailscale.com), which also encrypts it. Don't open port 8700 to the internet.
 
-**2. Connect providers.** On the Providers screen, tap **Connect**. Each one lists exactly what to tick.
+The server and the phone keep separate settings, so connect your providers on whichever one you use. Don't leave both building the same repo, or it'll build twice.
 
-**3. Add Ratrun to a repo.** In the repo's folder:
-
-```sh
-ratrun init
-```
-
-That works on the server machine. On another computer, copy `cli/ratrun.py` over and set `RATRUN_SERVER` first. Commands that run jobs also need `RATRUN_ADMIN_TOKEN`, which is in `/etc/ratrun/server.env`. On the server, just put `sudo` in front instead.
-
-This adds `.github/workflows/ratrun.yml` and `.circleci/config.yml`. Commit and push them to the default branch. Google needs neither file. If the repo already has a CircleCI config, `init` leaves it alone, and you'll need to merge in [the template](server/templates/circleci.yml).
-
-**4. Run something**, from the app's **New job** button or the command line:
+There's a command line on the server too:
 
 ```sh
+ratrun init                    # adds the files to a repo, instead of the taps above
 sudo ratrun run owner/repo "./gradlew assembleDebug" --image <image with the Android SDK> --minutes 30 --on-push
 sudo ratrun now
 sudo ratrun log <id>
@@ -108,11 +110,11 @@ Commands can be up to 500 characters, so put longer ones in a script in your rep
 - **CircleCI tokens can't be limited** to certain repos or actions.
 - **Each provider sees the code it builds.** Ratrun doesn't pass secrets to jobs, so keep signing keys out of them.
 
-## Phone alerts and emails
+## Alerts and emails
 
-Add an [ntfy](https://ntfy.sh) topic on the Providers screen to get an alert when a job fails or gets stuck, or when a provider changes its rules. Anyone who knows the topic name can read the alerts, so make it long and random.
+The app notifies you when a job fails or gets stuck, or when a provider changes its rules. If you use a server, add an [ntfy](https://ntfy.sh) topic on its Providers screen to get the same alerts. Anyone who knows the topic name can read the alerts, so make it long and random.
 
-Some changes are only announced by email. Paste one in with **Check an email**, or forward them automatically by sending the raw message to `POST /api/cloud/email` with `RATRUN_EMAIL_TOKEN` as the bearer token. Emails can be faked, so they only ever warn you. They never pause a provider.
+Some changes are only announced by email. Paste one in with **Check an email**, or, with a server, forward them automatically by sending the raw message to `POST /api/cloud/email` with `RATRUN_EMAIL_TOKEN` as the bearer token. Emails can be faked, so they only ever warn you. They never pause a provider.
 
 ## Your own machines
 
@@ -129,7 +131,7 @@ These jobs show up in Now and History too, with machine details at `/fleet`. For
 
 Workers dial out, so they work behind mobile networks, use little data when idle, and recover if the link drops. Each has its own token, which can't submit jobs. A job runs as an ordinary command with no sandbox, so only run code you trust.
 
-## Settings (server)
+## Server settings
 
 | Variable | Default | |
 |---|---|---|

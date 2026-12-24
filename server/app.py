@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Nathan Gentil
 """
-Ratrun scheduler v0.5: deadline-priced background compute, plus a free-tier
+Ratrun scheduler v0.6: deadline-priced background compute, plus a free-tier
 scheduler for CI jobs on GitHub, CircleCI and Google Cloud Build (cloud.py).
 
 Runs on any x86-64 box (FastAPI + uvicorn + SQLite).
@@ -45,11 +45,13 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
+from api import Api
 from cloud import Cloud
-from providers import PROVIDERS, ProviderError
-from watch import AI_KINDS, AIError, Watcher
+from db import DB
+from providers import PROVIDERS  # noqa: F401  (tests use it)
+from watch import Watcher
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 ADMIN_TOKEN = os.environ.get("RATRUN_ADMIN_TOKEN", "")
 DB_PATH = os.environ.get("RATRUN_DB", "ratrun.db")
 LEASE_GRACE_S = int(os.environ.get("RATRUN_LEASE_GRACE", "120"))     # past timeout before a lease expires
@@ -67,65 +69,15 @@ PRICE_TIERS = [  # (max hours of slack, multiplier, name)
     (float("inf"), 0.25, "whenever"),
 ]
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS jobs (
-    id TEXT PRIMARY KEY, cmd TEXT NOT NULL, tags TEXT DEFAULT '',
-    created REAL NOT NULL, deadline REAL NOT NULL,
-    timeout_s INTEGER NOT NULL, est_cpu_s INTEGER NOT NULL,
-    tier TEXT NOT NULL, price REAL NOT NULL,
-    status TEXT NOT NULL DEFAULT 'queued',          -- queued|leased|done|failed|cancelled
-    worker TEXT, lease_until REAL,
-    attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
-    started REAL, finished REAL, runtime_s REAL, net_bytes INTEGER,
-    exit_code INTEGER, stdout TEXT, stderr TEXT, error TEXT,
-    late INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, deadline);
-CREATE TABLE IF NOT EXISTS workers (
-    id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
-    created REAL NOT NULL, last_seen REAL, info TEXT NOT NULL DEFAULT '{}',
-    enabled INTEGER NOT NULL DEFAULT 1
-);
-"""
 
 
 # ------------------------------------------------------------------ storage
 
-class DB:
-    """SQLite in WAL mode behind one lock. Plenty for hundreds of sticks;
-    swap for Postgres when it isn't."""
-
-    def __init__(self, path: str):
-        self.lock = threading.Lock()
-        self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.executescript(SCHEMA)
-
-    def q(self, sql, args=()):
-        with self.lock:
-            return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
-
-    def x(self, sql, args=()):
-        with self.lock:
-            return self.conn.execute(sql, args).rowcount
-
-    def tx(self, fn):
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                out = fn(self.conn)
-                self.conn.execute("COMMIT")
-                return out
-            except BaseException:
-                self.conn.execute("ROLLBACK")
-                raise
-
-
 db = DB(DB_PATH)
 cloud = Cloud(db, DB_PATH)
 watcher = Watcher(cloud)
+api = Api(cloud, watcher, {n: (Path(__file__).parent / "templates" / n).read_text()
+                           for n in ("ratrun.yml", "circleci.yml")})
 
 
 def hash_token(tok: str) -> str:
@@ -451,10 +403,6 @@ async def result(job_id: str, request: Request, worker_id: str = Depends(worker_
 STATIC = Path(__file__).parent / "static"
 
 
-def explain(exc: Exception):
-    raise HTTPException(400, str(exc))
-
-
 def need_token():
     if not ADMIN_TOKEN:
         raise HTTPException(400, "Set RATRUN_ADMIN_TOKEN before saving any keys")
@@ -462,42 +410,6 @@ def need_token():
 
 class LoginIn(BaseModel):
     token: str
-
-
-class CloudJobIn(BaseModel):
-    repo: str = Field(..., pattern=r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$", description="owner/name on GitHub")
-    cmd: str = Field(..., min_length=1, max_length=500, description="Shell command, run in the repo's folder")
-    name: str = Field("", max_length=80)
-    ref: str = Field("", max_length=200, pattern=r"^[A-Za-z0-9_./-]*$", description="Branch. Blank = default branch")
-    image: str = Field("ubuntu:24.04", max_length=300, pattern=r"^[a-z0-9][A-Za-z0-9_./:@-]*$")
-    max_minutes: int = Field(30, ge=1, le=360)
-    provider: str = Field("", description="Blank = pick automatically")
-    on_push: bool = Field(False, description="Also build every new push to this branch")
-    batch: bool = Field(False, description="True if this isn't building or testing the repo. Never sent to GitHub")
-
-
-class ProviderEdit(BaseModel):
-    on: Optional[bool] = None
-    max_units: Optional[float] = Field(None, ge=0, le=1e7)
-    reset_day: Optional[int] = Field(None, ge=1, le=31)
-
-
-class AlertAnswer(BaseModel):
-    yes: bool
-
-
-class AIIn(BaseModel):
-    kind: str
-    key: str = ""
-    base: str = ""
-    fast: str = ""
-    strong: str = ""
-
-
-class SettingsIn(BaseModel):
-    ntfy: Optional[str] = Field(None, max_length=300)
-    public_url: Optional[str] = Field(None, max_length=300)
-    ai_cap: Optional[float] = Field(None, ge=0, le=1000)
 
 
 class Pairing:
@@ -576,221 +488,6 @@ def template(name: str):
     return FileResponse(STATIC.parent / "templates" / name, media_type="text/plain")
 
 
-def view(j: dict, now: float) -> dict:
-    p = PROVIDERS.get(j["provider"] or "")
-    return {"id": j["id"], "kind": "cloud", "name": j["name"], "repo": j["repo"], "provider": p.name if p else None,
-            "status": j["status"], "percent": cloud.percent(j, now) if not j["external"] else None,
-            "share": j["share"], "external": bool(j["external"]), "step": j["step"], "reason": j["reason"],
-            "error": j["error"], "started": j["started"], "finished": j["finished"], "created": j["created"], "commit": (j["commit_sha"] or "")[:7],
-            "url": j["url"] if (j["url"] or "").startswith("https://") else None, "cancelling": bool(j["cancel"])}
-
-
-def live_share(j: dict, row: Optional[dict], now: float) -> Optional[float]:
-    if not row or not j["started"] or not row["max_units"] or cloud._free(j["provider"], j["repo"]):
-        return 0.0 if row and j["started"] else None
-    return PROVIDERS[j["provider"]].units(now - j["started"]) / row["max_units"]
-
-
-def fleet_view(j: dict) -> dict:
-    return {"id": j["id"], "kind": "fleet", "name": j["cmd"][:60], "repo": "", "provider": "My machines",
-            "status": {"leased": "running"}.get(j["status"], j["status"]), "percent": None, "share": None,
-            "external": False, "step": j["worker"], "reason": "Waiting for a free machine", "error": j["error"],
-            "started": j["started"], "finished": j["finished"], "created": j["created"], "url": None,
-            "cancelling": False}
-
-
-@app.get("/api/cloud/now", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_now():
-    now, rows = time.time(), cloud.rows()
-    out = []
-    for j in db.q("SELECT * FROM cloud_jobs WHERE status IN ('starting','running','queued') "
-                  "ORDER BY status='queued', created LIMIT 200"):
-        v = view(j, now)
-        if j["status"] == "running":
-            v["share"] = live_share(j, rows.get(j["provider"]), now)
-        out.append(v)
-    out += [fleet_view(j) for j in db.q("SELECT * FROM jobs WHERE status IN ('leased','queued') "
-                                        "ORDER BY status='queued', deadline LIMIT 100")]
-    out.sort(key=lambda v: v["status"] == "queued")
-    alerts = db.q("SELECT * FROM alerts WHERE state='open' ORDER BY created DESC LIMIT 50")
-    for a in alerts:
-        a["action"] = json.loads(a["action"])
-        a["url"] = a["url"] if (a["url"] or "").startswith("https://") else None
-    return {"jobs": out, "alerts": alerts, "now": now, "connected": len(rows)}
-
-
-@app.get("/api/cloud/history", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_history(q: str = Query("", max_length=100), before: Optional[float] = None):
-    before, page = before or time.time() + 60, 50
-    like = "%" + re.sub(r"([%_\\])", r"\\\1", q.strip()) + "%"
-    match = "(name LIKE ? ESCAPE '\\' OR repo LIKE ? ESCAPE '\\' OR status LIKE ? ESCAPE '\\' " \
-            "OR provider LIKE ? ESCAPE '\\')"
-    rows = [view(j, 0) for j in db.q(
-        f"SELECT * FROM cloud_jobs WHERE finished < ? AND {match} ORDER BY finished DESC LIMIT ?",
-        (before, like, like, like, like, page))]
-    rows += [fleet_view(j) for j in db.q(
-        "SELECT * FROM jobs WHERE finished < ? AND (cmd LIKE ? ESCAPE '\\' OR status LIKE ? ESCAPE '\\' "
-        "OR 'my machines' LIKE ? ESCAPE '\\') ORDER BY finished DESC LIMIT ?", (before, like, like, like, page))]
-    rows.sort(key=lambda r: -r["finished"])
-    return {"jobs": rows[:page], "more": len(rows) >= page}
-
-
-@app.post("/api/cloud/jobs", status_code=201, dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_submit(j: CloudJobIn):
-    if j.provider and j.provider not in PROVIDERS:
-        raise HTTPException(400, "Unknown provider")
-    if j.batch and j.provider == "github":
-        raise HTTPException(400, "GitHub only allows jobs that build, test or publish the repo itself")
-    body = j.model_dump()
-    body["name"] = j.name.strip() or f"{j.repo.split('/')[1]}: {j.cmd[:40]}"
-    if j.on_push:
-        try:
-            return {"id": cloud.add_auto(body)}
-        except ProviderError as exc:
-            explain(exc)
-    return {"id": cloud.submit(body)}
-
-
-@app.get("/api/cloud/repos", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_repos():
-    return {"repos": cloud.repo_list()}
-
-
-@app.delete("/api/cloud/on-push/{aid}", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_auto_off(aid: str):
-    if not db.x("DELETE FROM autos WHERE id=?", (aid,)):
-        raise HTTPException(404, "already off")
-    return {"ok": True}
-
-
-def cloud_job(jid: str) -> dict:
-    rows = db.q("SELECT * FROM cloud_jobs WHERE id=?", (jid,))
-    if not rows:
-        raise HTTPException(404, "no such job")
-    return rows[0]
-
-
-@app.get("/api/cloud/jobs/{jid}", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_get(jid: str):
-    j = cloud_job(jid)
-    return {**view(j, time.time()), **{k: j[k] for k in ("cmd", "image", "ref", "max_minutes", "mem_mb", "cpu_s",
-                                                           "units", "sent")}}
-
-
-@app.get("/api/cloud/jobs/{jid}/log", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_log(jid: str):
-    try:
-        return {"log": cloud.log(cloud_job(jid))}
-    except ProviderError as exc:
-        explain(exc)
-
-
-@app.post("/api/cloud/jobs/{jid}/cancel", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_cancel(jid: str):
-    if not cloud.cancel(jid):
-        raise HTTPException(409, "That job isn't waiting or running")
-    return {"ok": True}
-
-
-@app.post("/api/cloud/jobs/{jid}/again", status_code=201, dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_again(jid: str):
-    j = cloud_job(jid)
-    if j["external"]:
-        raise HTTPException(400, "Ratrun didn't start that job, so it can't run it again")
-    return {"id": cloud.submit({**j, "provider": j["want"], "auto_id": None})}
-
-
-@app.get("/api/cloud/providers", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_providers():
-    ai = watcher.ai.config()
-    return {"providers": [{**c, "scan": watcher.progress.get(c["id"]),
-                           "pages": db.q("SELECT COUNT(*) n FROM pages WHERE provider=? AND read_at IS NOT NULL",
-                                         (c["id"],))[0]["n"],
-                           "rules": db.q("SELECT kind, rule, quote, url FROM rules WHERE provider=? "
-                                         "ORDER BY kind LIMIT 200", (c["id"],))} for c in cloud.cards()],
-            "ai": {"kinds": {k: {"name": v["name"], "fast": v.get("fast", ""), "strong": v.get("strong", "")}
-                             for k, v in AI_KINDS.items()},
-                   "using": ai and {k: ai[k] for k in ("kind", "fast", "strong")},
-                   "spent": round(watcher.ai.spent(), 4), "cap": watcher.ai.cap()},
-            "ntfy": cloud.get("ntfy", ""), "public_url": cloud.get("public_url", "")}
-
-
-def need_provider(pid: str):
-    if pid not in PROVIDERS:
-        raise HTTPException(404, "no such provider")
-
-
-@app.post("/api/cloud/providers/{pid}/connect", dependencies=[Depends(admin), Depends(need_token)], tags=["cloud"])
-def cloud_connect(pid: str, values: dict):
-    need_provider(pid)
-    try:
-        info = cloud.connect(pid, values)
-    except ProviderError as exc:
-        explain(exc)
-    watcher.poke.set()
-    return {"account": info.get("account")}
-
-
-@app.patch("/api/cloud/providers/{pid}", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_edit(pid: str, e: ProviderEdit):
-    need_provider(pid)
-    if e.on is not None:
-        db.x("UPDATE providers SET state=?, note=NULL WHERE id=?", ("ready" if e.on else "off", pid))
-    if e.max_units is not None:
-        db.x("UPDATE providers SET max_units=? WHERE id=?", (e.max_units, pid))
-    if e.reset_day is not None:
-        db.x("UPDATE providers SET reset_day=?, exhausted_until=NULL, used_at=NULL WHERE id=?", (e.reset_day, pid))
-    cloud.poke.set()
-    return {"ok": True}
-
-
-@app.delete("/api/cloud/providers/{pid}", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_disconnect(pid: str):
-    db.x("DELETE FROM providers WHERE id=?", (pid,))
-    return {"ok": True}
-
-
-@app.post("/api/cloud/alerts/{aid}", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_alert(aid: str, a: AlertAnswer):
-    if not cloud.answer_alert(aid, a.yes):
-        raise HTTPException(404, "already answered")
-    return {"ok": True}
-
-
-@app.put("/api/cloud/ai", dependencies=[Depends(admin), Depends(need_token)], tags=["cloud"])
-def cloud_ai(a: AIIn):
-    if a.kind not in AI_KINDS:
-        raise HTTPException(400, "Unknown AI")
-    try:
-        watcher.ai.save(a.kind, a.key, a.base, a.fast, a.strong)
-    except AIError as exc:
-        explain(exc)
-    for pid in cloud.rows():
-        cloud.set(f"scan:{pid}", 0)               # build the rule sheets now
-    watcher.poke.set()
-    return {"ok": True}
-
-
-@app.delete("/api/cloud/ai", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_ai_off():
-    db.x("DELETE FROM settings WHERE key='ai'")
-    return {"ok": True}
-
-
-@app.patch("/api/cloud/settings", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_settings(s: SettingsIn):
-    for k, v in s.model_dump(exclude_none=True).items():
-        if k != "ai_cap" and v and not re.match(r"https?://", v):
-            raise HTTPException(400, "That needs to start with https://")
-        cloud.set(k, v)
-    return {"ok": True}
-
-
-@app.post("/api/cloud/paste-email", dependencies=[Depends(admin)], tags=["cloud"])
-def cloud_paste(body: dict):
-    return {"result": watcher.inbound(str(body.get("text", ""))[:500_000].encode())}
-
-
 @app.post("/api/cloud/email", tags=["cloud"])
 async def cloud_email(request: Request, authorization: Optional[str] = Header(None)):
     """Raw forwarded email. Uses its own token, which can't do anything else."""
@@ -803,6 +500,20 @@ async def cloud_email(request: Request, authorization: Optional[str] = Header(No
         if len(raw) > 2_000_000:
             raise HTTPException(413, "email too big")
     return {"result": await asyncio.to_thread(watcher.inbound, raw)}
+
+
+@app.api_route("/api/cloud/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+               dependencies=[Depends(admin)], include_in_schema=False)
+async def cloud_api(path: str, request: Request):
+    """Everything the screens use. See api.py, which the phone app shares."""
+    raw = b""
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > 2_000_000:
+            raise HTTPException(413, "too big")
+    status, out = await asyncio.to_thread(api.handle, request.method, path, dict(request.query_params), raw,
+                                          bool(ADMIN_TOKEN))
+    return JSONResponse(out, status)
 
 
 # ------------------------------------------------------------------ fleet page

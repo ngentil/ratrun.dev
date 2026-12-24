@@ -16,9 +16,11 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -29,12 +31,20 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.ByteArrayInputStream;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Finds your Ratrun server, then shows its screens. */
+/** Shows Ratrun's screens: from this phone by default, or from a server if one was chosen. */
 public class MainActivity extends Activity {
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    /** Made-up address for the screens inside the app. Nothing is ever fetched from it. */
+    private static final String INSIDE = "https://inside.ratrun.invalid";
+    private static final String CSP = "default-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'self'";
+    private final ExecutorService calls = Executors.newFixedThreadPool(4);
+    private boolean visible;
     private SharedPreferences prefs;
     private WebView web;
     private boolean failed;
@@ -45,7 +55,7 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         prefs = getSharedPreferences("ratrun", MODE_PRIVATE);
         String server = prefs.getString("server", null);
-        if (server == null) showConnect(null);
+        if (server == null) showLocal();
         else showWeb(server);
     }
 
@@ -58,6 +68,14 @@ public class MainActivity extends Activity {
         box.setPadding(dp(20), dp(28), dp(20), dp(28));
         box.addView(text("Ratrun", 26, R.color.text, true));
         if (problem != null) box.addView(text(problem, 16, R.color.text, false));
+
+        Button none = button("Run on this phone, no server", false);
+        none.setOnClickListener(v -> {
+            search++;
+            prefs.edit().remove("server").apply();
+            showLocal();
+        });
+        box.addView(none);
 
         final TextView status = text("", 16, R.color.soft, false);
         final LinearLayout found = new LinearLayout(this);
@@ -78,7 +96,7 @@ public class MainActivity extends Activity {
         box.addView(address);
         final Button connect = button("Connect", true);
         box.addView(connect);
-        box.addView(text("No server yet? The command to install one is on ratrun's GitHub page. "
+        box.addView(text("You don't need a server. One only helps if you want pushes noticed within a minute. "
                 + "Away from home, use its Tailscale address.", 14, R.color.soft, false));
 
         final Runnable go = () -> {
@@ -139,6 +157,8 @@ public class MainActivity extends Activity {
     private void use(String url) {
         search++;
         prefs.edit().putString("server", url).apply();
+        Local.schedule(this, false);        // the server does the work now
+        wake(false);
         showWeb(url);
     }
 
@@ -146,6 +166,7 @@ public class MainActivity extends Activity {
 
     @SuppressLint("SetJavaScriptEnabled")   // only ever loads the user's own server
     private void showWeb(final String server) {
+        final boolean inside = server.equals(INSIDE);
         closeWeb();
         failed = false;
         web = new WebView(this);
@@ -154,12 +175,19 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
+        s.setUserAgentString(s.getUserAgentString() + " RatrunApp");
+        // Only our own screens get to call into the app, never a page from a server.
+        if (inside) web.addJavascriptInterface(new Bridge(), "RatrunPhone");
         web.setWebChromeClient(new WebChromeClient());      // needed for confirm boxes
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
                 Uri u = r.getUrl();
-                if (Finder.sameServer(server, u)) return false;
+                if (inside ? INSIDE.equals(u.getScheme() + "://" + u.getHost()) : Finder.sameServer(server, u)) return false;
+                if (!inside && "ratrun".equals(u.getScheme()) && r.hasGesture()) {
+                    v.post(() -> showConnect(null));
+                    return true;
+                }
                 if ("https".equals(u.getScheme())) {
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, u).addCategory(Intent.CATEGORY_BROWSABLE));
@@ -171,13 +199,34 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                if (!inside) return null;
+                String path = r.getUrl().getPath();
+                String name = "/".equals(path) ? "index.html" : "/static/app.js".equals(path) ? "app.js"
+                        : "/static/app.css".equals(path) ? "app.css" : null;
+                Map<String, String> headers = new HashMap<>();
+                headers.put("Content-Security-Policy", CSP);
+                try {
+                    if (name != null && INSIDE.equals(r.getUrl().getScheme() + "://" + r.getUrl().getHost())) {
+                        String type = name.endsWith("js") ? "text/javascript" : name.endsWith("css") ? "text/css" : "text/html";
+                        return new WebResourceResponse(type, "utf-8", 200, "OK", headers,
+                                new ByteArrayInputStream(Local.asset(MainActivity.this, name)));
+                    }
+                } catch (java.io.IOException ignored) {
+                    // answered below
+                }
+                return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", headers,
+                        new ByteArrayInputStream(new byte[0]));
+            }
+
+            @Override
             public void onPageStarted(WebView v, String url, Bitmap icon) {
                 failed = false;
             }
 
             @Override
             public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
-                if (r.isForMainFrame() && !failed) {
+                if (r.isForMainFrame() && !failed && !inside) {
                     failed = true;
                     showOffline(server);
                 }
@@ -188,6 +237,62 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(frame);
         web.loadUrl(server + "/");
+    }
+
+    private void showLocal() {
+        Local.schedule(this, true);
+        wake(true);
+        showWeb(INSIDE);
+    }
+
+    /** Tells Ratrun whether to check every few seconds (on screen) or leave it to Background. */
+    private void wake(final boolean on) {
+        final boolean want = on && visible && prefs.getString("server", null) == null;
+        io.execute(() -> {
+            try {
+                if (want || Local.running()) Local.get(this).callAttr("awake", want);
+            } catch (Exception e) {
+                android.util.Log.e("Ratrun", "couldn't start", e);
+            }
+        });
+    }
+
+    /** What the screens can ask the app to do. */
+    private final class Bridge {
+        @JavascriptInterface
+        public void call(final int id, String method, String path, String query, String body) {
+            final WebView from = web;
+            calls.execute(() -> {
+                String reply;
+                try {
+                    reply = Local.get(MainActivity.this).callAttr("handle", method, path, query, body).toString();
+                } catch (Exception e) {
+                    android.util.Log.e("Ratrun", "call failed", e);
+                    reply = "{\"status\":500,\"body\":{\"detail\":\"Ratrun couldn't start on this phone\"}}";
+                }
+                final String js = "ratrunReply(" + id + "," + reply + ")";     // Python escapes it to plain ASCII JSON
+                runOnUiThread(() -> {
+                    if (web != null && web == from) web.evaluateJavascript(js, null);
+                });
+            });
+        }
+
+        @JavascriptInterface
+        public void askNotify() {
+            if (android.os.Build.VERSION.SDK_INT >= 33) runOnUiThread(() ->
+                    requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1));
+        }
+
+        @JavascriptInterface
+        public void battery() {
+            runOnUiThread(() -> startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null))));
+        }
+
+        @JavascriptInterface
+        public void server() {
+            runOnUiThread(() -> showConnect(null));
+        }
     }
 
     private void showOffline(final String server) {
@@ -204,6 +309,12 @@ public class MainActivity extends Activity {
         Button other = button("Find it again", false);
         other.setOnClickListener(v -> showConnect(null));
         box.addView(other);
+        Button none = button("Run on this phone instead", false);
+        none.setOnClickListener(v -> {
+            prefs.edit().remove("server").apply();
+            showLocal();
+        });
+        box.addView(none);
         closeWeb();
         setContentView(box);
     }
@@ -221,7 +332,8 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         if (web == null) {
-            super.onBackPressed();
+            if (prefs.getString("server", null) == null) showLocal();
+            else super.onBackPressed();
             return;
         }
         web.evaluateJavascript("!!(window.ratrunBack && ratrunBack())", handled -> {
@@ -232,6 +344,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        visible = false;
+        wake(false);
         if (web != null) web.onPause();
         CookieManager.getInstance().flush();       // stay signed in if Android stops the app
     }
@@ -239,13 +353,16 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        visible = true;
+        wake(true);
         if (web != null) web.onResume();
     }
 
     @Override
     protected void onDestroy() {
         closeWeb();
-        io.shutdownNow();
+        io.shutdown();             // let the last "asleep" message through
+        calls.shutdown();
         super.onDestroy();
     }
 

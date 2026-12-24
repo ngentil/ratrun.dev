@@ -30,7 +30,7 @@ from urllib.robotparser import RobotFileParser
 
 import httpx
 
-from providers import PROVIDERS, ProviderError
+from providers import PROVIDERS
 
 UA = "RatrunBot/1.0 (+https://github.com/ngentil/ratrun.dev)"
 DAY = 86400
@@ -268,6 +268,10 @@ Only fill monthly_allowance for the free plan's monthly allowance, in {unit}. At
 
 # ------------------------------------------------------------------ the watcher
 
+class Offline(Exception):
+    pass
+
+
 class Watcher:
     def __init__(self, cloud):
         self.cloud, self.db, self.ai = cloud, cloud.db, AI(cloud)
@@ -275,7 +279,7 @@ class Watcher:
             self.db.conn.executescript(SCHEMA)
         self.http = httpx.Client(timeout=30, headers={"User-Agent": UA})
         self.poke, self.lock = threading.Event(), threading.Lock()
-        self.delay = 1.0
+        self.delay, self.max_pages = 1.0, MAX_PAGES
         self.progress: dict[str, str] = {}
         self._robots: dict[str, RobotFileParser] = {}
 
@@ -287,6 +291,8 @@ class Watcher:
             rp = RobotFileParser()
             try:
                 r = self.http.get(root + "/robots.txt", follow_redirects=True)
+            except httpx.TransportError:
+                raise
             except httpx.HTTPError:
                 return False                      # try again next time
             if r.status_code >= 500:
@@ -321,9 +327,9 @@ class Watcher:
         hosts = {urlsplit(u).netloc for u in p.key_pages + p.docs_roots}
         hosts |= {"docs." + h for h in hosts} | {h.replace("cloud.google.com", "docs.cloud.google.com") for h in hosts}
         ok = lambda u: urlsplit(u).scheme == "https" and urlsplit(u).netloc in hosts
-        seen, done = set(), 0
+        seen, done, online = set(), 0, False
         queue = deque(p.key_pages + p.docs_roots)
-        while queue and done < MAX_PAGES and not self.cloud.stop.is_set():
+        while queue and done < self.max_pages and not self.cloud.stop.is_set():
             url = queue.popleft()
             if url in seen:
                 continue
@@ -334,8 +340,12 @@ class Watcher:
             try:
                 _, text, links = self.fetch(url, ok)
             except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+                if isinstance(exc, httpx.TransportError) and not online:
+                    self.progress.pop(pid, None)
+                    raise Offline()               # our connection, not their page
                 self._unreadable(pid, url, key, str(exc) or type(exc).__name__)
             else:
+                online = True
                 self._read(pid, url, key, text)
                 queue.extend(x for x in links if x not in seen
                              and any(x == r or x.startswith(r.rstrip("/") + "/") for r in p.docs_roots))
@@ -519,20 +529,24 @@ class Watcher:
         self.judge(pid, "email: " + str(msg.get("Subject") or "pasted")[:150], "", new, True, may_pause=False)
         return "checked"
 
-    # -- thread
-    def run(self):
-        while not self.cloud.stop.is_set():
-            for pid in list(self.cloud.rows()):
-                last = self.cloud.get(f"scan:{pid}", 0)
-                if time.time() - last < DAY:
+    # -- once a day
+    def check_due(self):
+        for pid in list(self.cloud.rows()):
+            with self.lock:
+                if time.time() - self.cloud.get(f"scan:{pid}", 0) < DAY:
                     continue
                 try:
-                    with self.lock:
-                        self.scan(pid)
-                except (ProviderError, Exception):
+                    self.scan(pid)
+                except Offline:
+                    return
+                except Exception:
                     traceback.print_exc()
                     self.progress.pop(pid, None)
                 self.cloud.set(f"scan:{pid}", time.time())
+
+    def run(self):
+        while not self.cloud.stop.is_set():
+            self.check_due()
             self.poke.wait(600)
             self.poke.clear()
 

@@ -4,7 +4,7 @@ import importlib, json, os, sys, time
 from pathlib import Path
 import httpx, pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "server"))
-MODS = ("app", "cloud", "watch", "providers")
+MODS = ("app", "api", "phone", "db", "cloud", "watch", "providers")
 
 
 class Fakes:
@@ -13,7 +13,7 @@ class Fakes:
         self.calls, self.gh_used, self.goog_min, self.private = [], 0.0, 0.0, True
         self.run, self.gh_dispatch, self.runs, self.charged = None, "ok", [], 0.0
         self.build = "WORKING"; self.credits = 0; self.ai = []; self.ai_prompts = []; self.quota_note = False
-        self.pages = {}; self.sha, self.msg = "a" * 40, "first"
+        self.pages = {}; self.sha, self.msg = "a" * 40, "first"; self.files = {}
 
     def __call__(self, req):
         u, m = req.url, req.method
@@ -47,6 +47,7 @@ class Fakes:
                 if req.headers.get("if-none-match") == self.sha: return httpx.Response(304)
                 return httpx.Response(200, json={"sha": self.sha, "commit": {"message": self.msg}}, headers={"etag": self.sha})
             if p.endswith("/cancel"): return httpx.Response(202)
+            if "/contents/" in p: t = self.files.get(p.split('/contents/')[1]); return httpx.Response(200, text=t) if t else httpx.Response(404)
             if p == "/repos/me/app": return j({"private": self.private, "default_branch": "main"})
         if u.host == "circleci.com":
             if p.endswith("/me"): return j({"id": "u", "login": "me"})
@@ -390,3 +391,38 @@ def test_pairing_code_works_once_and_stops_guessing(w):
     assert [go(bad) for _ in range(5)] == [401] * 5 and go(c) == 401
     w.http.cookies.clear(); assert w.http.post("/api/pair").status_code == 401 and "ratrun" in w.http.get("/hello").json()
     assert go("") == 401
+
+
+# ---- no server: the phone app
+def test_phone_app_works_without_the_web_server(w, tmp_path):
+    import phone
+    heard = []
+    class N:
+        def alert(self, t, b): heard.append(t)
+    (tmp_path / "ph").mkdir(); phone.start(str(tmp_path / "ph"), json.dumps({"ratrun.yml": "R", "circleci.yml": "C"}), N())
+    def go(m, p, body=None, q=None):
+        r = json.loads(phone.handle(m, p, json.dumps(q or {}), json.dumps(body) if body else "")); return r["status"], r["body"]
+    assert go("GET", "now")[1]["connected"] == 0
+    assert go("POST", "providers/github/connect", {"token": "t"}) == (200, {"account": "me"})
+    s, r = go("POST", "jobs", {"repo": "me/app", "cmd": "make", "on_push": True, "check": True})
+    assert r["missing"][0]["path"] == ".github/workflows/ratrun.yml" and "/me/app/new/main?filename=" in r["missing"][0]["url"]
+    w.f.files[".github/workflows/ratrun.yml"] = "ratrun_job"
+    assert "id" in go("POST", "jobs", {"repo": "me/app", "cmd": "make", "on_push": True, "check": True})[1]
+    phone.background(False); assert go("GET", "now")[1]["jobs"][0]["status"] == "running"
+    w.f.run = "failure"; phone.background(False)
+    assert heard and go("GET", "history")[1]["jobs"][0]["status"] == "failed"
+    assert go("GET", "nope")[0] == 404 and go("POST", "jobs", {"repo": "bad"})[0] == 400
+
+
+def test_bad_input_is_refused(w):
+    post = lambda **k: w.http.post("/api/cloud/jobs", headers=w.h, json={"repo": "a/b", "cmd": "x", **k}).status_code
+    assert [post(repo="../x/y"), post(cmd=""), post(cmd="x" * 501), post(max_minutes=361), post(max_minutes=True), post(image="-v /:/x"), post(ref="a b"), post(provider="nope")] == [400] * 8
+    assert w.http.patch("/api/cloud/settings", headers=w.h, json={"ntfy": "javascript:x"}).status_code == 400
+    assert w.http.patch("/api/cloud/settings", headers=w.h, json={"ntfy": ""}).status_code == 200
+
+
+def test_being_offline_isnt_the_providers_fault(w, monkeypatch):
+    w.gh(); w.db.x("DELETE FROM pages")
+    def dead(req): raise httpx.ConnectError("no network")
+    w.watch.http = httpx.Client(transport=httpx.MockTransport(dead)); w.watch._robots.clear(); w.watch.check_due()
+    assert not w.db.q("SELECT 1 FROM pages") and not w.c.get("scan:github") and w.row("github")["state"] == "ready"

@@ -19,7 +19,20 @@ const btn = (text, onclick, cls) => el('button', { type: 'button', className: cl
 const link = (text, href) => el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, text);
 function toast(t) { const x = $('#toast'); x.textContent = t; x.className = 'on'; clearTimeout(toast.t); toast.t = setTimeout(() => x.className = '', 5000); }
 
+// In the phone app with no server, requests go straight to the app instead of over the network.
+const phone = window.RatrunPhone, waiting = {};
+let calls = 0;
+window.ratrunReply = (id, reply) => { waiting[id](reply); delete waiting[id]; };
+function viaPhone(method, path, body) {
+  const u = new URL(path, location.origin), id = ++calls;
+  return new Promise(done => { waiting[id] = done; phone.call(id, method, u.pathname.replace('/api/cloud/', ''), JSON.stringify(Object.fromEntries(u.searchParams)), body ? JSON.stringify(body) : ''); });
+}
 async function api(method, path, body) {
+  if (phone) {
+    const { status, body: data } = await viaPhone(method, path, body);
+    if (status >= 400) throw new Error(data.detail || 'Something went wrong');
+    return data;
+  }
   const r = await fetch(path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body) });
   const data = await r.json().catch(() => ({}));
   if (r.status === 401 && path !== '/login') { login(); throw new Error('Sign in first'); }
@@ -29,7 +42,10 @@ async function api(method, path, body) {
 }
 async function act(b, fn) {   // run a button's job, showing errors and blocking double taps
   b.disabled = true;
-  try { await fn(); } catch (e) { toast(e.message); } finally { b.disabled = false; }
+  dlg.querySelector('.err')?.remove();
+  try { await fn(); } catch (e) {     // a message behind the pop-up would be easy to miss
+    if (dlg.open) { const p = el('p', { className: 'failed err', role: 'alert' }, e.message); b.parentElement.before(p); p.scrollIntoView({ block: 'nearest' }); } else toast(e.message);
+  } finally { b.disabled = false; }
 }
 
 const share = s => s == null ? '–' : s === 0 ? 'free' : s < 0.001 ? '<0.1%' : (s * 100).toFixed(1) + '%';
@@ -145,7 +161,7 @@ function form(title, fields, submit, label, before) {
     el('div', { className: 'row' }, el('button', { type: 'submit', className: 'primary' }, label), btn('Close', () => dlg.close())));
   dlg.replaceChildren(f); if (!dlg.open) dlg.showModal(); return f;
 }
-const connect = p => form('Connect ' + p.name, p.fields, v => api('POST', `/api/cloud/providers/${p.id}/connect`, v), 'Connect',
+const connect = p => form('Connect ' + p.name, p.fields, async v => { await api('POST', `/api/cloud/providers/${p.id}/connect`, v); phone?.askNotify(); }, 'Connect',
   [el('p', {}, link('Open the token page', p.token_url)), el('ol', {}, p.steps.map(s => el('li', {}, s)))]);
 const limits = p => form(p.name + ' limit', [
   { name: 'max_units', label: `Free ${p.unit} a month`, type: 'number', value: p.max_units, min: 0 },
@@ -170,22 +186,54 @@ function aiCard(ai) {
       btn('Monthly budget', () => form('Monthly AI budget', [{ name: 'ai_cap', label: 'US dollars', type: 'number', value: ai.cap, min: 0, max: 1000 }], v => api('PATCH', '/api/cloud/settings', { ai_cap: +v.ai_cap }), 'Save')),
       ai.using && btn('Turn off', e => act(e.target, async () => { await api('DELETE', '/api/cloud/ai'); show(); }))));
 }
-const settingsCard = d => el('div', { className: 'card' }, el('h3', {}, 'Alerts and emails'),
+const phoneCard = () => el('div', { className: 'card' }, el('h3', {}, 'Running on this phone'),
+  el('p', {}, 'New pushes are noticed within about a minute while Ratrun is open, and about every 15 minutes when it\'s closed.'),
+  el('p', { className: 'soft' }, 'If builds start late, let Ratrun run in the background in your battery settings.'),
+  el('div', { className: 'row' }, btn('Battery settings', () => phone.battery()), btn('Check an email', checkEmail), btn('Use a server instead', () => phone.server())));
+const checkEmail = () => form('Check a provider email', [{ name: 'text', label: 'Paste it, including the From line', multiline: true }], async v => toast((await api('POST', '/api/cloud/paste-email', v)).result), 'Check');
+const settingsCard = d => phone ? phoneCard() : el('div', { className: 'card' }, el('h3', {}, 'Alerts and emails'),
   el('p', {}, d.ntfy ? 'Phone alerts are on.' : 'Get a phone alert when a job fails or a provider changes its rules.'),
   el('div', { className: 'row' },
     btn('Phone alerts', () => form('Phone alerts', [{ name: 'ntfy', label: 'ntfy topic address', value: d.ntfy, optional: true, hint: 'https://ntfy.sh/a-long-secret-name' }, { name: 'public_url', label: "Ratrun's address, to open from an alert", value: d.public_url, optional: true }], v => api('PATCH', '/api/cloud/settings', v), 'Save')),
-    btn('Check an email', () => form('Check a provider email', [{ name: 'text', label: 'Paste it, including the From line', multiline: true }], async v => toast((await api('POST', '/api/cloud/paste-email', v)).result), 'Check'))),
-  el('p', {}, el('a', { href: '/fleet' }, 'My machines')));
+    btn('Check an email', checkEmail)),
+  el('p', {}, el('a', { href: '/fleet' }, 'My machines')),
+  navigator.userAgent.includes('RatrunApp') && el('p', {}, el('a', { href: 'ratrun:switch' }, 'Use a different server, or none')));
 
-function newJob() {
-  form('New job', [
+// Lists the files a repo needs before providers can build it, each one tap away on GitHub.
+function setup(job, files) {
+  const start = check => async e => act(e.target, async () => {
+    const r = await api('POST', '/api/cloud/jobs', { ...job, check });
+    if (r.missing) { setup(job, r.missing); toast('Not there yet'); throw new Error('Still missing: ' + r.missing.map(f => f.path).join(', ')); }
+    dlg.close(); go('now');
+  });
+  dlg.replaceChildren(el('div', {}, el('h3', {}, 'One-time setup for this repo'),
+    el('p', {}, 'Providers need a small file in the repo. Tap to open it on GitHub, then tap Commit changes.'),
+    files.map(f => el('div', { className: 'card' }, el('b', {}, f.provider), el('p', { className: 'soft' }, f.path),
+      f.merge && el('p', { className: 'warn' }, 'This repo already has this file, so you\'ll need to merge the two.'),
+      el('p', {}, link(f.merge ? 'Edit it on GitHub' : 'Add it on GitHub', f.url)),
+      el('details', {}, el('summary', {}, 'If the page opens empty, copy this in'), el('pre', {}, f.text)))),
+    el('div', { className: 'row' }, btn("I've added it, run the job", start(true), 'primary'), btn('Run anyway', start(false)), btn('Close', () => dlg.close()))));
+  if (!dlg.open) dlg.showModal();
+}
+
+let repoNames = null;
+async function newJob() {
+  const f = form('New job', [
     { name: 'repo', label: 'Repo', hint: 'owner/name' }, { name: 'cmd', label: 'Command', hint: './gradlew assembleDebug', maxLength: 500 },
     { name: 'name', label: 'Name', optional: true }, { name: 'image', label: 'Docker image', value: 'ubuntu:24.04' },
     { name: 'ref', label: 'Branch', optional: true }, { name: 'max_minutes', label: 'Longest it can run, in minutes', type: 'number', value: 30, min: 1, max: 360 },
     { name: 'provider', label: 'Provider', options: [['', 'Pick for me'], ['github', 'GitHub'], ['circleci', 'CircleCI'], ['google', 'Google']] },
     { name: 'on_push', type: 'checkbox', label: 'Build on every push' },
     { name: 'batch', type: 'checkbox', label: "This isn't building or testing the repo (for example, crunching data). GitHub doesn't allow that, so it goes elsewhere." }],
-    async v => { await api('POST', '/api/cloud/jobs', { ...v, max_minutes: +v.max_minutes }); tab = 'now'; }, 'Run');
+    async v => {
+      const job = { ...v, max_minutes: +v.max_minutes }, r = await api('POST', '/api/cloud/jobs', { ...job, check: true });
+      tab = 'now';
+      if (r.missing) { setTimeout(() => setup(job, r.missing)); }
+    }, 'Run');
+  const pick = (name, id, values) => { const i = f.elements[name]; f.querySelector('#' + id)?.remove(); f.append(el('datalist', { id }, values.map(value => el('option', { value })))); i.setAttribute('list', id); };
+  pick('image', 'images', ['ubuntu:24.04', 'node:22', 'python:3.12', 'ghcr.io/cirruslabs/android-sdk:34']);
+  repoNames ??= (await api('GET', '/api/cloud/repo-names').catch(() => ({ names: [] }))).names;
+  if (repoNames.length) pick('repo', 'repos', repoNames); else repoNames = null;
 }
 
 function openRepo(r) {
@@ -238,6 +286,6 @@ async function show() {
 }
 // Don't redraw while someone is reading or typing.
 function tickle() { if (dlg.open || document.hidden || main.querySelector('details[open]')) timer = setTimeout(tickle, 5000); else show(); }
-$('#new').onclick = newJob;
+$('#new').onclick = () => newJob();
 $('#tabs').onclick = e => e.target.dataset.tab && go(e.target.dataset.tab);
 show();

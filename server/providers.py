@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Optional
 from urllib.parse import quote, urlencode
 
 import httpx
@@ -204,6 +204,15 @@ class GitHub(Provider):
         body = r.json()
         return {"sha": body["sha"], "message": body["commit"]["message"], "etag": r.headers.get("etag", "")}
 
+    def file(self, cfg, repo, path) -> Optional[str]:
+        """A text file from the default branch, or None if it isn't there."""
+        r = self.call("GET", f"{self.api}/repos/{repo}/contents/{path}", ok=(200, 404),
+                      headers={**self._h(cfg), "Accept": "application/vnd.github.raw+json"})
+        return r.text if r.status_code == 200 else None
+
+    def repo_names(self, cfg) -> list[str]:
+        return [r["full_name"] for r in self._get(cfg, "/user/repos", sort="pushed", per_page=100)]
+
     def default_branch(self, cfg, repo) -> str:
         return self._get(cfg, f"/repos/{repo}")["default_branch"]
 
@@ -257,7 +266,8 @@ class GitHub(Provider):
         except ProviderError as exc:
             if " 404" in str(exc):
                 raise ProviderError(f"{repo} has no .github/workflows/{self.WORKFLOW} on its default branch, or the "
-                                    f"token can't see it. Run `ratrun init` in that repo and push.")
+                                    f"token can't see it. Start a new job for that repo and Ratrun will help you add it "
+                                    f"(or run `ratrun init` there).")
             raise
         body = r.json() if r.content else {}
         if body.get("workflow_run_id"):
@@ -456,7 +466,8 @@ class CircleCI(Provider):
             res = self._post(cfg, f"/project/{slug}/pipeline", {"branch": branch, "parameters": params},
                              unconfirmed=True)
         if not res.get("id"):
-            raise ProviderError("CircleCI didn't start anything. Run `ratrun init` in that repo and push.")
+            raise ProviderError("CircleCI didn't start anything. Check the repo's .circleci/config.yml is "
+                                "the one Ratrun gave you.")
         return {"ext_id": res["id"], "url": f"https://app.circleci.com/pipelines/{slug}/{res.get('number', '')}"}
 
     def _jobs(self, cfg, job):

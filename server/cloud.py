@@ -89,6 +89,7 @@ class Cloud:
         self.tick_lock = threading.Lock()
         self.last_external = 0.0
         self.retry_at: dict[str, float] = {}
+        self.on_alert = None                      # the phone app shows its own notification
 
     # ---------------------------------------------------------- secrets + settings
 
@@ -136,6 +137,8 @@ class Cloud:
         self.db.x("INSERT INTO alerts (id, created, provider, title, body, old, new, url, action) "
                   "VALUES (?,?,?,?,?,?,?,?,?)",
                   (aid, time.time(), provider, title, body, old, new, url, json.dumps(action or {})))
+        if self.on_alert:
+            self._guard(self.on_alert, title, body or "")
         topic = self.get("ntfy")
         if topic:
             headers = {"Title": title.encode("utf-8")}

@@ -31,6 +31,8 @@ jobs:
           sudo ratrun now
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
       - uses: gradle/actions/setup-gradle@v4
       - name: Signing key
         env:
@@ -42,8 +44,10 @@ jobs:
           fi
       - name: Build the app
         run: |
-          ./gradlew --no-daemon -PappVersion="0.5.$GITHUB_RUN_NUMBER" -PappCode="$GITHUB_RUN_NUMBER" :android:assembleRelease
+          ./gradlew --no-daemon -PappVersion="0.6.$GITHUB_RUN_NUMBER" -PappCode="$GITHUB_RUN_NUMBER" :android:assembleRelease
           cp android/build/outputs/apk/release/*.apk Ratrun.apk && ls -la Ratrun.apk
+      - name: Check the suggested Android build image exists
+        run: docker manifest inspect ghcr.io/cirruslabs/android-sdk:34 > /dev/null
       - name: Allow the emulator to run fast
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -69,11 +73,11 @@ jobs:
         run: |
           HAVE=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=1" --jq length)
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$HAVE" != 0 ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
-             && git diff --quiet "$BEFORE" "$GITHUB_SHA" -- android build.gradle gradle.properties; then
+             && git diff --quiet "$BEFORE" "$GITHUB_SHA" -- android server build.gradle gradle.properties; then
             echo "The app didn't change, so there's nothing to release."; exit 0
           fi
           if [ -z "$SIGNED" ]; then
             echo "::error::Everything passed, but the app wasn't released: add the KEYSTORE_BASE64 secret, then re-run this."; exit 1
           fi
-          V="0.5.$GITHUB_RUN_NUMBER"
+          V="0.6.$GITHUB_RUN_NUMBER"
           gh release create "ratrun-v$V" Ratrun.apk --target "$GITHUB_SHA" --title "Ratrun v$V" --notes-file android/CHANGES.txt

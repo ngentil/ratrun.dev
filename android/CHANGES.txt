@@ -1,2 +1,8 @@
+No server needed any more: everything runs on your phone.
+Helps you add the files each repo needs, one tap at a time.
+Pick your repo from a list instead of typing it.
+A notification when a build fails or a provider changes its rules.
+Error messages now show inside the form instead of behind it.
+
 First version: see what's running, waiting and finished, and connect your providers.
 Finds your Ratrun server on the Wi-Fi by itself.

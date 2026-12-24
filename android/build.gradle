@@ -1,5 +1,6 @@
 plugins {
     id 'com.android.application'
+    id 'com.chaquo.python'
 }
 
 // The same key as the other apps, so Ministore accepts it. Locally and in checks there's no key: debug signing is used.
@@ -13,8 +14,11 @@ android {
         minSdk 26
         targetSdk 34
         versionCode(((rootProject.findProperty('appCode') ?: '1') as String).toInteger())
-        versionName((rootProject.findProperty('appVersion') ?: '0.5.0') as String)
+        versionName((rootProject.findProperty('appVersion') ?: '0.6.0') as String)
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
     }
+    // The same screens and repo files the server uses.
+    sourceSets { main { assets.srcDirs = ['../server/static', '../server/templates'] } }
     signingConfigs {
         fixed {
             storeFile key
@@ -27,12 +31,26 @@ android {
         release {
             minifyEnabled true
             shrinkResources true
-            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             signingConfig key.exists() ? signingConfigs.fixed : signingConfigs.debug
         }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// Ratrun's own Python code runs inside the app, so there's no second copy of the scheduler to maintain.
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        pip {
+            install "httpx==0.27.2"
+            install "cryptography==42.0.8"
+        }
+    }
+    sourceSets {
+        main { srcDirs = ["../server"] }
     }
 }
