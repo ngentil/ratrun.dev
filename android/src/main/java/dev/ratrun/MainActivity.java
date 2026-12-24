@@ -220,6 +220,11 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageFinished(WebView v, String url) {
+                CookieManager.getInstance().flush();       // remember a sign-in straight away
+            }
+
+            @Override
             public void onPageStarted(WebView v, String url, Bitmap icon) {
                 failed = false;
             }
