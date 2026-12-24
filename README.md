@@ -22,6 +22,20 @@ The **Repos** screen shows how many free minutes each private repo has used this
 
 Checked in December 2026. Public repos are free on GitHub's standard machines, so Ratrun only ever runs them there.
 
+## Which provider suits what
+
+| | GitHub | CircleCI | Google |
+|---|---|---|---|
+| Android apps (APK) | Best | Best | OK |
+| Websites | Best | OK | OK |
+| Firmware (ESP32) | Best | OK | OK |
+| Tests | Best | Best | OK |
+| Data crunching | Not allowed | Small jobs only | Best |
+| Builds over an hour | Best | No | Best |
+| Credit or debit card needed | No | No | Yes, not prepaid |
+
+These are Ratrun's own ratings, based on each provider's rules, time limits and free allowance. You don't have to choose: Ratrun follows the hard limits by itself. **New job** has ready-made commands for each kind of build.
+
 ## Build on every push
 
 Tick **Build on every push** when you make a job. After that, you just push:
@@ -108,7 +122,7 @@ Commands can be up to 500 characters, so put longer ones in a script in your rep
 - **Google charges you past the free minutes.** They cover your whole billing account, but Ratrun only sees one project and its global builds. Don't build elsewhere on the same account. Storing code and files can also cost a little if you go past Google's free storage.
 - **CircleCI's usage report is up to a day behind.** Ratrun adds its own count on top, but jobs you start elsewhere show up late.
 - **CircleCI tokens can't be limited** to certain repos or actions.
-- **Each provider sees the code it builds.** Ratrun doesn't pass secrets to jobs, so keep signing keys out of them.
+- **Each provider sees the code it builds.** Ratrun doesn't pass secrets to jobs, so keep signing keys out of them. That means its Android builds are debug APKs, signed with a throwaway key: fine for testing, but they won't install over an app signed with your own key.
 
 ## Alerts and emails
 

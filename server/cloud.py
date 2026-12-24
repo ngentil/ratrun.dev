@@ -402,7 +402,9 @@ class Cloud:
                 why.append(f"{p.name} is nearly full, resets in {days(end - now)}")
                 continue
             # Even split: the smallest percentage used goes next. Percentages, because allowances differ in size.
-            best = min(best or (9.9, 0, ""), (used / row["max_units"], end, pid))
+            # Data jobs only go to CircleCI if nothing else has room: its rules frown on bulk work.
+            last = 1 if job["batch"] and pid == "circleci" else 0
+            best = min(best or (9.9, 0, ""), (last + used / row["max_units"], end, pid))
         if best:
             return best[2], ""
         return None, "; ".join(why) or f"{job['want']} isn't connected"
@@ -598,7 +600,7 @@ class Cloud:
     def cards(self) -> list[dict]:
         now, rows, out = time.time(), self.rows(), []
         for pid, p in PROVIDERS.items():
-            card = {"id": pid, "name": p.name, "connected": pid in rows, "token_url": p.token_url,
+            card = {"id": pid, "name": p.name, "connected": pid in rows, "token_url": p.token_url, "best": p.best, "needs_card": p.needs_card,
                     "steps": p.steps, "fields": p.fields}
             row = rows.get(pid)
             if row:

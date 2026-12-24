@@ -1,3 +1,7 @@
+Shows which provider is best for what, on the Providers screen.
+New job asks what you're building and fills in the command for you.
+APKs and other built files are now saved so you can download them.
+
 No server needed any more: everything runs on your phone.
 Helps you add the files each repo needs, one tap at a time.
 Pick your repo from a list instead of typing it.

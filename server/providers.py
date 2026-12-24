@@ -35,6 +35,10 @@ QUOTA_RE = re.compile(r"spending limit|payments have failed|out of (?:build )?cr
                       re.I)
 
 
+USES = {"android": "Android apps (APK)", "web": "Websites", "firmware": "Firmware (ESP32)", "tests": "Tests",
+        "data": "Data crunching", "long": "Builds over an hour"}
+
+
 class ProviderError(Exception):
     """Something the user should read. Never put a token in the message."""
 
@@ -84,6 +88,10 @@ class Provider:
     error_retry_s = 300
     usage_source = "provider"
     token_url = ""
+    # For the guide in the app. Keys match USES; values are (rating, note), rating 2 = best, 1 = fine, 0 = no.
+    best = ""
+    good: dict[str, tuple[int, str]] = {}
+    needs_card = False
     steps: list[str] = []
     fields: list[dict] = []      # name, label, secret, optional, multiline
     key_pages: list[str] = []    # pricing, limits and terms: a change here can pause the provider
@@ -146,6 +154,9 @@ class GitHub(Provider):
     PLAN_MINUTES = {"free": 2000, "pro": 3000}
     api = os.environ.get("RATRUN_GITHUB_API", "https://api.github.com")
     token_url = "https://github.com/settings/personal-access-tokens/new"
+    best = "Most builds, and anything in a public repo (free)"
+    good = {"android": (2, ""), "web": (2, ""), "firmware": (2, ""), "tests": (2, ""),
+            "data": (0, "GitHub's rules only allow work on the repo's own software"), "long": (2, "up to 6 hours")}
     steps = ["Repository access: pick the repos you want to build",
              "Repository permissions: Actions = Read and write, Contents = Read-only",
              "Account permissions: Plan = Read-only"]
@@ -371,6 +382,9 @@ class CircleCI(Provider):
     usage_source = "provider, up to a day behind, plus Ratrun's own count"
     api = os.environ.get("RATRUN_CIRCLECI_API", "https://circleci.com")
     token_url = "https://app.circleci.com/settings/user/tokens"
+    best = "Builds and tests under an hour, in private repos"
+    good = {"android": (2, ""), "web": (1, ""), "firmware": (1, ""), "tests": (2, ""),
+            "data": (1, "small jobs only: its rules ban excessive bulk activity"), "long": (0, "60 minutes at most")}
     steps = ["Use one CircleCI organisation only. Free users aren't allowed a second one",
              "Its tokens can't be limited, so only add repos you're happy for Ratrun to reach",
              "Create a personal API token and paste it here",
@@ -531,7 +545,12 @@ class GoogleBuild(Provider):
     logs = os.environ.get("RATRUN_GLOG_API", "https://logging.googleapis.com")
     token_uri = os.environ.get("RATRUN_GOOGLE_TOKEN", "https://oauth2.googleapis.com/token")
     token_url = "https://console.cloud.google.com/iam-admin/serviceaccounts"
-    steps = ["Turn on the Cloud Build API in your project",
+    best = "Data crunching and long jobs"
+    needs_card = True
+    good = {"android": (1, ""), "web": (1, ""), "firmware": (1, ""), "tests": (1, ""), "data": (2, ""),
+            "long": (2, "up to 6 hours")}
+    steps = ["Google needs a credit or debit card on the account. It doesn't take prepaid cards",
+             "Turn on the Cloud Build API in your project",
              "Make a service account with these roles: Cloud Build Editor, Storage Admin, Logs Viewer, "
              "Service Account User",
              "Create a JSON key for it and paste the whole file here",

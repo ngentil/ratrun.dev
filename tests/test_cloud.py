@@ -426,3 +426,16 @@ def test_being_offline_isnt_the_providers_fault(w, monkeypatch):
     def dead(req): raise httpx.ConnectError("no network")
     w.watch.http = httpx.Client(transport=httpx.MockTransport(dead)); w.watch._robots.clear(); w.watch.check_due()
     assert not w.db.q("SELECT 1 FROM pages") and not w.c.get("scan:github") and w.row("github")["state"] == "ready"
+
+
+def test_guide_matches_what_the_scheduler_does(w):
+    from providers import PROVIDERS, USES
+    d = w.http.get("/api/cloud/providers", headers=w.h).json()
+    assert [g["use"] for g in d["guide"]] == list(USES.values()) and all(p["best"] for p in d["providers"])
+    for p in PROVIDERS.values():
+        assert set(p.good) == set(USES) and (p.good["long"][0] > 0) == (p.max_minutes > 60)
+        assert any(r == 2 for r, _ in p.good.values())
+    w.gh(); w.google(); w.circle(); w.db.x("UPDATE providers SET used=100, used_at=?, max_units=2000 WHERE id='google'", (time.time(),))
+    w.db.x("UPDATE providers SET used=0, used_at=? WHERE id='circleci'", (time.time(),))
+    i = w.add(batch=True); assert w.c.choose(w.job(i))[0] == "google"        # not the emptier CircleCI
+    i = w.add(max_minutes=90); assert w.c.choose(w.job(i))[0] != "circleci"

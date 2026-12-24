@@ -114,13 +114,23 @@ const pages = {
   },
   async providers() {
     const d = await api('GET', '/api/cloud/providers');
-    return [d.providers.map(card), aiCard(d.ai), settingsCard(d)];
+    return [guide(d.guide), d.providers.map(card), aiCard(d.ai), settingsCard(d)];
   },
 };
 
 const STATE = { ready: ['Ready', 'done'], full: ['Used up', 'warn'], paused: ['Paused', 'warn'], off: ['Off', 'soft'], 'no usage figure': ['Checking usage', 'soft'] };
+function guide(rows) {
+  const mark = r => el('td', { className: ['soft', '', 'done'][r.rating] }, ['No', 'OK', 'Best'][r.rating]);
+  const notes = rows.flatMap(r => r.on.filter(o => o.note).map(o => [r.use, o]));
+  return el('details', { className: 'card' }, el('summary', {}, 'Which provider is best for what?'),
+    el('table', {}, el('thead', {}, el('tr', {}, el('td'), rows[0].on.map(o => el('th', { scope: 'col' }, o.name)))),
+      el('tbody', {}, rows.map(r => el('tr', {}, el('th', { scope: 'row' }, r.use), r.on.map(mark))))),
+    el('ul', { className: 'soft' }, notes.map(([use, o]) => el('li', {}, `${o.name}, ${use.toLowerCase().replace('apk', 'APK').replace('esp32', 'ESP32')}: ${o.note}.`))),
+    el('p', { className: 'soft' }, 'You don\'t have to choose. Ratrun picks one that suits the job and has room.'));
+}
 function card(p) {
-  if (!p.connected) return el('div', { className: 'card between' }, el('h3', {}, p.name), btn('Connect', () => connect(p), 'primary'));
+  if (!p.connected) return el('div', { className: 'card' }, el('div', { className: 'between' }, el('h3', {}, p.name), btn('Connect', () => connect(p), 'primary')),
+    el('p', { className: 'soft' }, `Best for: ${p.best}.${p.needs_card ? ' Needs a credit or debit card.' : ''}`));
   const [t, cls] = STATE[p.state], s = p.stats, na = v => v == null ? 'not offered' : v;
   const edit = body => e => act(e.target, async () => { await api('PATCH', '/api/cloud/providers/' + p.id, body); show(); });
   const mins = v => v == null ? 'none yet' : v < 90 ? Math.round(v) + ' s' : Math.round(v / 60) + ' min';
@@ -134,6 +144,7 @@ function card(p) {
     el('p', { className: 'soft' }, `Resets in ${inDays(p.resets)}` + (p.runs_out ? `. Runs out in about ${inDays(p.runs_out)} at this pace` : '')),
     el('details', {}, el('summary', {}, 'Details'),
       el('ul', {},
+        el('li', {}, `Best for: ${p.best}`),
         el('li', {}, `Account: ${p.account}`),
         el('li', {}, `Usage from: ${p.source}` + (p.checked ? `, checked ${when(p.checked)}` : '')),
         el('li', {}, `Charged this month: ${p.charged_usd == null ? 'not offered' : '$' + p.charged_usd.toFixed(2)}`),
@@ -216,20 +227,33 @@ function setup(job, files) {
   if (!dlg.open) dlg.showModal();
 }
 
+// Each one saves what it makes to $RATRUN_OUT, or there'd be nothing to download.
+const KINDS = {
+  android: { name: 'Android app (APK)', image: 'ghcr.io/cirruslabs/android-sdk:34', cmd: 'chmod +x gradlew && ./gradlew assembleDebug && find . -path "*/outputs/apk/*" -name "*.apk" -exec cp {} "$RATRUN_OUT" \\;' },
+  web: { name: 'Website (npm)', image: 'node:22', cmd: 'npm ci && npm run build && for d in dist build out; do if [ -d $d ]; then cp -r $d "$RATRUN_OUT"; fi; done' },
+  firmware: { name: 'ESP32 firmware (PlatformIO)', image: 'python:3.12', cmd: 'pip install -q platformio && pio run && cd .pio/build && find . -name "firmware.bin" -exec cp --parents {} "$RATRUN_OUT" \\;' },
+  tests: { name: 'Tests (npm)', image: 'node:22', cmd: 'npm ci && npm test' },
+  data: { name: 'Data crunching (Python)', image: 'python:3.12', cmd: 'pip install -q -r requirements.txt && python main.py', batch: true },
+  other: { name: 'Something else', image: 'ubuntu:24.04', cmd: '' },
+};
 let repoNames = null;
 async function newJob() {
   const f = form('New job', [
-    { name: 'repo', label: 'Repo', hint: 'owner/name' }, { name: 'cmd', label: 'Command', hint: './gradlew assembleDebug', maxLength: 500 },
+    { name: 'repo', label: 'Repo', hint: 'owner/name' },
+    { name: 'kind', label: 'What are you building?', options: Object.entries(KINDS).map(([k, v]) => [k, v.name]) },
+    { name: 'cmd', label: 'Command', multiline: true, maxLength: 500 },
     { name: 'name', label: 'Name', optional: true }, { name: 'image', label: 'Docker image', value: 'ubuntu:24.04' },
     { name: 'ref', label: 'Branch', optional: true }, { name: 'max_minutes', label: 'Longest it can run, in minutes', type: 'number', value: 30, min: 1, max: 360 },
     { name: 'provider', label: 'Provider', options: [['', 'Pick for me'], ['github', 'GitHub'], ['circleci', 'CircleCI'], ['google', 'Google']] },
     { name: 'on_push', type: 'checkbox', label: 'Build on every push' },
     { name: 'batch', type: 'checkbox', label: "This isn't building or testing the repo (for example, crunching data). GitHub doesn't allow that, so it goes elsewhere." }],
     async v => {
-      const job = { ...v, max_minutes: +v.max_minutes }, r = await api('POST', '/api/cloud/jobs', { ...job, check: true });
+      const { kind, ...rest } = v, job = { ...rest, max_minutes: +v.max_minutes }, r = await api('POST', '/api/cloud/jobs', { ...job, check: true });
       tab = 'now';
       if (r.missing) { setTimeout(() => setup(job, r.missing)); }
     }, 'Run');
+  const fill = () => { const k = KINDS[f.elements.kind.value]; f.elements.cmd.value = k.cmd; f.elements.image.value = k.image; f.elements.batch.checked = !!k.batch; };
+  f.elements.kind.addEventListener('change', fill); fill();
   const pick = (name, id, values) => { const i = f.elements[name]; f.querySelector('#' + id)?.remove(); f.append(el('datalist', { id }, values.map(value => el('option', { value })))); i.setAttribute('list', id); };
   pick('image', 'images', ['ubuntu:24.04', 'node:22', 'python:3.12', 'ghcr.io/cirruslabs/android-sdk:34']);
   repoNames ??= (await api('GET', '/api/cloud/repo-names').catch(() => ({ names: [] }))).names;

@@ -13,7 +13,7 @@ import traceback
 from typing import Optional
 from urllib.parse import quote
 
-from providers import PROVIDERS, ProviderError
+from providers import PROVIDERS, USES, ProviderError
 from watch import AI_KINDS, AIError
 
 FILES = {"github": ("ratrun.yml", ".github/workflows/ratrun.yml"), "circleci": ("circleci.yml", ".circleci/config.yml")}
@@ -244,6 +244,8 @@ class Api:
                                                   "NULL", (c["id"],))[0]["n"],
                                "rules": self.db.q("SELECT kind, rule, quote, url FROM rules WHERE provider=? "
                                                   "ORDER BY kind LIMIT 200", (c["id"],))} for c in self.cloud.cards()],
+                "guide": [{"use": label, "on": [{"name": p.name, "rating": p.good[k][0], "note": p.good[k][1]}
+                                                for p in PROVIDERS.values()]} for k, label in USES.items()],
                 "ai": {"kinds": {k: {"name": v["name"], "fast": v.get("fast", ""), "strong": v.get("strong", "")}
                                  for k, v in AI_KINDS.items()},
                        "using": ai and {k: ai[k] for k in ("kind", "fast", "strong")},
