@@ -1,4 +1,4 @@
-# Ratrun
+<h1><img src="docs/img/rat.svg" alt="A gnarly rat" height="80" align="middle"> Ratrun</h1>
 
 **[ratrun.dev](https://ratrun.dev)**
 
