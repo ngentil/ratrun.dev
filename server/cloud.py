@@ -27,6 +27,8 @@ from providers import (PROVIDERS, NotReady, ProviderError, QuotaError, Unconfirm
 SAFE = 0.90
 TICK_S = 10
 EXTERNAL_EVERY_S = 900
+PUSH_EVERY_S = 60
+SKIP_RE = re.compile(r"\[(?:skip ci|ci skip|no ci|skip ratrun)\]", re.I)
 UNCONFIRMED_GIVE_UP_S = 600
 KEEP_S = 365 * 86400
 STUCK_GRACE_S = 600
@@ -59,6 +61,12 @@ CREATE TABLE IF NOT EXISTS alerts (
     id TEXT PRIMARY KEY, created REAL NOT NULL, provider TEXT, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
     old TEXT, new TEXT, url TEXT, action TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'open'
 );
+CREATE TABLE IF NOT EXISTS autos (              -- build on every push
+    id TEXT PRIMARY KEY, repo TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, cmd TEXT NOT NULL,
+    image TEXT NOT NULL, max_minutes INTEGER NOT NULL, want TEXT NOT NULL DEFAULT '', batch INTEGER NOT NULL DEFAULT 0,
+    sha TEXT NOT NULL, etag TEXT NOT NULL DEFAULT '', checked REAL, error TEXT, created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS repos (repo TEXT PRIMARY KEY, public INTEGER NOT NULL, checked REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -70,6 +78,10 @@ class Cloud:
         self.db = db
         with db.lock:
             db.conn.executescript(SCHEMA)
+            have = {r[1] for r in db.conn.execute("PRAGMA table_info(cloud_jobs)")}
+            for col in ("commit_sha", "auto_id"):          # added after v0.3.0
+                if col not in have:
+                    db.conn.execute(f"ALTER TABLE cloud_jobs ADD COLUMN {col} TEXT")
         self.box = Fernet(self._secret_key(db_path))
         self.http = httpx.Client(timeout=15)
         self.stop = threading.Event()
@@ -246,6 +258,96 @@ class Cloud:
         except ProviderError:                     # saved key can't be unlocked
             return False
 
+    def visibility(self, repo: str) -> Optional[bool]:
+        """True if public, False if private, None if GitHub isn't connected. Raises if GitHub can't tell us."""
+        row = self.rows().get("github")
+        if not row or not repo:
+            return None
+        public = PROVIDERS["github"].is_public(self.cfg(row), repo)
+        self.db.x("INSERT INTO repos VALUES (?,?,?) ON CONFLICT(repo) DO UPDATE SET public=excluded.public, "
+                  "checked=excluded.checked", (repo, int(public), time.time()))
+        return public
+
+    def repo_list(self) -> list[dict]:
+        """What each repo has used this billing month, on each provider."""
+        rows, now = self.rows(), time.time()
+        names = {r["repo"] for r in self.db.q("SELECT DISTINCT repo FROM cloud_jobs WHERE repo!='' "
+                                              "UNION SELECT repo FROM autos")}
+        use: dict[str, dict[str, float]] = {}
+        for pid, row in rows.items():
+            start, _ = period(row["reset_day"], now)
+            for r in self.db.q("SELECT repo, SUM(units) u FROM cloud_jobs WHERE provider=? AND finished>=? "
+                               "AND repo!='' GROUP BY repo", (pid, start)):
+                use.setdefault(r["repo"], {})[pid] = r["u"] or 0
+            if pid == "github" and (row["used_at"] or 0) >= start:
+                # GitHub's own figure also covers runs Ratrun never saw. It can be late, so use the bigger one.
+                for repo, n in (json.loads(row["usage"]).get("by_repo") or {}).items():
+                    mine = use.setdefault(repo, {})
+                    mine[pid] = max(mine.get(pid, 0), n)
+        known = {r["repo"]: bool(r["public"]) for r in self.db.q("SELECT * FROM repos")}
+        autos = self.db.q("SELECT id, repo, branch, name, cmd, error FROM autos ORDER BY created")
+        out = []
+        for repo in names | set(use):
+            by = [{"provider": PROVIDERS[p].name, "minutes": round(u / PROVIDERS[p].units_per_min, 1),
+                   "share": u / rows[p]["max_units"] if rows[p]["max_units"] else None}
+                  for p, u in use.get(repo, {}).items() if u > 0]
+            out.append({"repo": repo, "public": known.get(repo), "by": sorted(by, key=lambda b: -b["minutes"]),
+                        "minutes": round(sum(b["minutes"] for b in by), 1),
+                        "autos": [a for a in autos if a["repo"] == repo]})
+        return sorted(out, key=lambda r: (bool(r["public"]), -r["minutes"], r["repo"].lower()))
+
+    # ---------------------------------------------------------- build on push
+
+    def add_auto(self, j: dict) -> str:
+        """Remember this job for every push, and build the newest commit now."""
+        row = self.rows().get("github")
+        if not row:
+            raise ProviderError("Connect GitHub first. Ratrun uses it to see your pushes.")
+        gh, cfg = PROVIDERS["github"], self.cfg(row)
+        branch = j["ref"] or gh.default_branch(cfg, j["repo"])
+        head = gh.head(cfg, j["repo"], branch)
+        old = self.db.q("SELECT id FROM autos WHERE repo=? AND branch=? AND name=?", (j["repo"], branch, j["name"]))
+        aid = old[0]["id"] if old else secrets.token_hex(6)
+        self.db.x("INSERT OR REPLACE INTO autos (id, repo, branch, name, cmd, image, max_minutes, want, batch, sha, "
+                  "etag, checked, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (aid, j["repo"], branch, j["name"], j["cmd"], j["image"], j["max_minutes"], j["provider"],
+                   int(j["batch"]), head["sha"], head["etag"], time.time(), time.time()))
+        return self.submit({**j, "ref": branch, "commit_sha": head["sha"], "auto_id": aid})
+
+    def _check_push(self, auto: dict):
+        now = time.time()
+        if now - (auto["checked"] or 0) < PUSH_EVERY_S:
+            return
+        self.db.x("UPDATE autos SET checked=? WHERE id=?", (now, auto["id"]))
+        row = self.rows().get("github")
+        try:
+            if not row:
+                raise ProviderError("GitHub isn't connected")
+            head = PROVIDERS["github"].head(self.cfg(row), auto["repo"], auto["branch"], auto["etag"])
+        except ProviderError as exc:
+            self.db.x("UPDATE autos SET error=? WHERE id=?", (str(exc), auto["id"]))
+            return
+        if not head or head["sha"] == auto["sha"]:
+            self.db.x("UPDATE autos SET error=NULL, etag=? WHERE id=?",
+                      (head["etag"] if head else auto["etag"], auto["id"]))
+            return
+
+        def _swap(conn):       # all or nothing, so a crash can't miss a push or build it twice
+            if not conn.execute("UPDATE autos SET sha=?, etag=?, error=NULL WHERE id=? AND sha=?",
+                                (head["sha"], head["etag"], auto["id"], auto["sha"])).rowcount:
+                return
+            if SKIP_RE.search(head["message"]):
+                return
+            # Only the newest push matters. Stopping the older build saves minutes.
+            note = "Replaced by a newer push"
+            conn.execute("UPDATE cloud_jobs SET status='cancelled', finished=?, error=?, reason=NULL "
+                         "WHERE auto_id=? AND status='queued'", (now, note, auto["id"]))
+            conn.execute(f"UPDATE cloud_jobs SET cancel=1, error=? WHERE auto_id=? AND status IN {ACTIVE}",
+                         (note, auto["id"]))
+            self._insert(conn, {**auto, "ref": auto["branch"], "provider": auto["want"],
+                                "commit_sha": head["sha"], "auto_id": auto["id"]})
+        self.db.tx(_swap)
+
     # ---------------------------------------------------------- choosing
 
     def choose(self, job: dict) -> tuple[Optional[str], str]:
@@ -254,6 +356,18 @@ class Cloud:
         if not rows:
             return None, "No providers connected yet"
         skip = json.loads(job["skip"])
+        if not job["want"] and not job["batch"]:
+            try:
+                public = self.visibility(job["repo"])
+            except ProviderError as exc:
+                return None, f"Can't check whether this repo is public. {exc}"
+            if public:                            # free there, so never spend another provider's allowance on it
+                gh = rows["github"]
+                if gh["state"] != "ready":
+                    return None, f"Public repos run on GitHub, which is {gh['state']}"
+                if job["max_minutes"] > PROVIDERS["github"].max_minutes:
+                    return None, "GitHub only allows 360 minutes a job"
+                return "github", ""
         for pid, row in rows.items():
             p = PROVIDERS.get(pid)
             if not p or (job["want"] and pid != job["want"]):
@@ -284,8 +398,8 @@ class Cloud:
             if used + p.units(job["max_minutes"] * 60) > SAFE * row["max_units"]:
                 why.append(f"{p.name} is nearly full, resets in {days(end - now)}")
                 continue
-            est = self.estimate(job, pid) or job["max_minutes"] * 60
-            best = min(best or (9.9, 0, ""), ((used + p.units(est)) / row["max_units"], end, pid))
+            # Even split: the smallest percentage used goes next. Percentages, because allowances differ in size.
+            best = min(best or (9.9, 0, ""), (used / row["max_units"], end, pid))
         if best:
             return best[2], ""
         return None, "; ".join(why) or f"{job['want']} isn't connected"
@@ -309,6 +423,8 @@ class Cloud:
         with self.tick_lock:
             for pid in self.rows():
                 self._guard(self.refresh_usage, pid)
+            for auto in self.db.q("SELECT * FROM autos"):
+                self._guard(self._check_push, auto)
             for job in self.db.q(f"SELECT * FROM cloud_jobs WHERE external=0 AND status IN {ACTIVE} ORDER BY created"):
                 self._guard(self._poll, job)
             for job in self.db.q("SELECT * FROM cloud_jobs WHERE status='queued' ORDER BY created LIMIT 200"):
@@ -357,7 +473,8 @@ class Cloud:
     def _bounce(self, job, pid, msg):
         """This provider can't run the job. Try another, or fail if none is left."""
         skip = sorted(set(json.loads(job["skip"])) | {pid})
-        rest = [p for p in self.rows() if p not in skip and not job["want"]]
+        rest = [p for p in self.rows() if p not in skip and not job["want"]
+                and not self._free("github", job["repo"])]          # public repos have nowhere else to go
         if rest:
             self.db.x("UPDATE cloud_jobs SET status='queued', provider=NULL, sent=NULL, skip=?, error=? WHERE id=?",
                       (json.dumps(skip), msg, job["id"]))
@@ -416,7 +533,8 @@ class Cloud:
             units = PROVIDERS[pid].units(((res.get("finished") or time.time()) - (job["started"] or time.time())))
         share = units / row["max_units"] if row and units is not None else None
         started = res.get("started") or job["started"]
-        self.db.x("UPDATE cloud_jobs SET status=?, provider=?, started=?, finished=?, units=?, share=?, error=?, "
+        self.db.x("UPDATE cloud_jobs SET status=?, provider=?, started=?, finished=?, units=?, share=?, "
+                  "error=COALESCE(?, error), "
                   "url=COALESCE(?, url), step=NULL, reason=NULL WHERE id=?",
                   (res["status"], pid, started, res.get("finished") or time.time(), units, share,
                    res.get("error"), res.get("url"), job["id"]))
@@ -447,12 +565,17 @@ class Cloud:
     # ---------------------------------------------------------- used by the API
 
     def submit(self, j: dict) -> str:
-        jid = secrets.token_hex(6)
-        self.db.x("INSERT INTO cloud_jobs (id, name, repo, ref, cmd, image, max_minutes, want, batch, created) "
-                  "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                  (jid, j["name"], j["repo"], j["ref"], j["cmd"], j["image"], j["max_minutes"], j["provider"],
-                   int(j["batch"]), time.time()))
+        jid = self.db.tx(lambda conn: self._insert(conn, j))
         self.poke.set()
+        return jid
+
+    @staticmethod
+    def _insert(conn, j: dict) -> str:
+        jid = secrets.token_hex(6)
+        conn.execute("INSERT INTO cloud_jobs (id, name, repo, ref, cmd, image, max_minutes, want, batch, created, "
+                     "commit_sha, auto_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (jid, j["name"], j["repo"], j["ref"], j["cmd"], j["image"], j["max_minutes"], j["provider"],
+                      int(j["batch"]), time.time(), j.get("commit_sha"), j.get("auto_id")))
         return jid
 
     def cancel(self, jid: str) -> bool:

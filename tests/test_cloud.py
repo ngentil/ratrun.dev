@@ -13,7 +13,7 @@ class Fakes:
         self.calls, self.gh_used, self.goog_min, self.private = [], 0.0, 0.0, True
         self.run, self.gh_dispatch, self.runs, self.charged = None, "ok", [], 0.0
         self.build = "WORKING"; self.credits = 0; self.ai = []; self.ai_prompts = []; self.quota_note = False
-        self.pages = {}
+        self.pages = {}; self.sha, self.msg = "a" * 40, "first"
 
     def __call__(self, req):
         u, m = req.url, req.method
@@ -41,8 +41,12 @@ class Fakes:
                                     "steps": [] if self.quota_note else [{"name": "Run the job", "status": "in_progress"}]}]})
             if p.endswith("/annotations"): return j([{"message": "recent account payments have failed or your spending limit needs to be increased"}])
             if p.endswith("/logs"): return httpx.Response(200, text="2026-01-01T00:00:00.1Z hi\nratrun-stats mem=50000000 cpu_us=3000000")
-            if p.endswith("/tarball"): return httpx.Response(200, content=b"tar")
+            if "/tarball" in p: return httpx.Response(200, content=b"tar")
             if p == "/user/repos": return j([])
+            if "/commits/" in p:
+                if req.headers.get("if-none-match") == self.sha: return httpx.Response(304)
+                return httpx.Response(200, json={"sha": self.sha, "commit": {"message": self.msg}}, headers={"etag": self.sha})
+            if p.endswith("/cancel"): return httpx.Response(202)
             if p == "/repos/me/app": return j({"private": self.private, "default_branch": "main"})
         if u.host == "circleci.com":
             if p.endswith("/me"): return j({"id": "u", "login": "me"})
@@ -312,3 +316,65 @@ def test_unreadable_saved_key_doesnt_break_the_screens(w):
     w.c.refresh_usage("github", force=True); w.c.tick()
     assert w.http.get("/api/cloud/now", headers=w.h).status_code == 200
     assert "Connect again" in w.http.get("/api/cloud/providers", headers=w.h).json()["providers"][0]["error"]
+
+
+# ---- build on push, and repo usage
+def push(w, sha, msg="x"):
+    w.f.sha, w.f.msg = sha * 40, msg; w.db.x("UPDATE autos SET checked=0"); w.c.tick()
+def jobs(w): return w.db.q("SELECT * FROM cloud_jobs WHERE external=0 ORDER BY created, rowid")
+
+
+def test_push_builds_that_exact_commit_once(w):
+    w.gh(); i = w.add(on_push=True); w.c.tick()
+    assert w.f.sent["inputs"]["commit"] == "a" * 40 and w.f.sent["ref"] == "main"
+    w.db.x("UPDATE cloud_jobs SET ext_id='6'"); push(w, "a"); assert len(jobs(w)) == 1
+    push(w, "b"); assert w.f.sent["inputs"]["commit"] == "b" * 40; push(w, "b"); assert len(jobs(w)) == 2
+    push(w, "c", "docs [skip ci]"); push(w, "c"); assert len(jobs(w)) == 2
+
+
+def test_new_push_replaces_old_build(w):
+    w.gh(); i = w.add(on_push=True); w.db.x("UPDATE providers SET state='paused'"); w.c.tick()
+    push(w, "b"); push(w, "c"); s = [j["status"] for j in jobs(w)]
+    assert s == ["cancelled", "cancelled", "queued"] and "newer push" in jobs(w)[0]["error"]
+    w.db.x("UPDATE providers SET state='ready'"); w.c.tick(); push(w, "d")
+    assert jobs(w)[2]["cancel"] == 1 and any(p.endswith("/cancel") for _, p in w.f.calls)
+
+
+def test_push_works_on_other_providers(w):
+    w.f.gh_used = 1700; w.gh(); w.google(); w.add(on_push=True); w.c.tick()
+    assert jobs(w)[0]["provider"] == "google" and any(p.endswith("/tarball/" + "a" * 40) for _, p in w.f.calls)
+    aid = w.db.q("SELECT id FROM autos")[0]["id"]
+    assert w.http.delete(f"/api/cloud/on-push/{aid}", headers=w.h).status_code == 200; push(w, "b"); assert len(jobs(w)) == 1
+
+
+def test_on_push_needs_github(w):
+    r = w.http.post("/api/cloud/jobs", headers=w.h, json={"repo": "me/app", "cmd": "x", "on_push": True})
+    assert r.status_code == 400 and "Connect GitHub" in r.json()["detail"]
+
+
+def test_public_repos_only_ever_use_github(w):
+    w.f.private = False; w.f.gh_used = 1999; w.gh(); w.google()
+    i = w.add(); w.c.tick(); assert w.job(i)["provider"] == "github"
+    w.db.x("UPDATE cloud_jobs SET ext_id='6'"); w.f.gh_dispatch = "404"; i = w.add(); w.c.tick(); w.c.tick()
+    assert w.job(i)["status"] == "failed" and "ratrun init" in w.job(i)["error"]
+    w.db.x("UPDATE providers SET state='off' WHERE id='github'"); i = w.add(); w.c.tick()
+    assert w.job(i)["status"] == "queued" and "Public repos run on GitHub" in w.job(i)["reason"]
+
+
+def test_private_repo_usage_is_split_by_provider(w):
+    w.f.gh_used = 100; w.gh(); w.google(); i = w.add(); w.c.tick(); w.f.build = "SUCCESS"; w.c.tick()
+    r = [x for x in w.http.get("/api/cloud/repos", headers=w.h).json()["repos"] if x["repo"] == "me/app"][0]
+    by = {b["provider"]: b for b in r["by"]}
+    assert r["public"] is False and by["GitHub"]["minutes"] == 100 and by["GitHub"]["share"] == 0.05
+    assert by["Google"]["minutes"] == 2 and r["minutes"] == 102
+
+
+def test_private_usage_stays_evenly_split(w):
+    w.f.credits = 0; w.gh(); w.circle(); w.google()
+    w.db.x("UPDATE providers SET max_units=30000, used=0, used_at=? WHERE id='circleci'", (time.time(),))
+    for n in range(60):
+        i = w.add(max_minutes=10); pid, _ = w.c.choose(w.job(i))
+        w.db.x("UPDATE cloud_jobs SET status='done', provider=?, started=?, finished=?, units=? WHERE id=?",
+               (pid, time.time() - 600, time.time() + 1, 10 * w.app.PROVIDERS[pid].units_per_min, i))
+    shares = [w.c.used_now(r) / r["max_units"] for r in w.c.rows().values()]
+    assert max(shares) - min(shares) < 0.01 and min(shares) > 0.05

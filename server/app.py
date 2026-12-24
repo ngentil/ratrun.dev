@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Nathan Gentil
 """
-Ratrun scheduler v0.3: deadline-priced background compute, plus a free-tier
+Ratrun scheduler v0.4: deadline-priced background compute, plus a free-tier
 scheduler for CI jobs on GitHub, CircleCI and Google Cloud Build (cloud.py).
 
 Runs on any x86-64 box (FastAPI + uvicorn + SQLite).
@@ -49,7 +49,7 @@ from cloud import Cloud
 from providers import PROVIDERS, ProviderError
 from watch import AI_KINDS, AIError, Watcher
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 ADMIN_TOKEN = os.environ.get("RATRUN_ADMIN_TOKEN", "")
 DB_PATH = os.environ.get("RATRUN_DB", "ratrun.db")
 LEASE_GRACE_S = int(os.environ.get("RATRUN_LEASE_GRACE", "120"))     # past timeout before a lease expires
@@ -467,6 +467,7 @@ class CloudJobIn(BaseModel):
     image: str = Field("ubuntu:24.04", max_length=300, pattern=r"^[a-z0-9][A-Za-z0-9_./:@-]*$")
     max_minutes: int = Field(30, ge=1, le=360)
     provider: str = Field("", description="Blank = pick automatically")
+    on_push: bool = Field(False, description="Also build every new push to this branch")
     batch: bool = Field(False, description="True if this isn't building or testing the repo. Never sent to GitHub")
 
 
@@ -539,7 +540,7 @@ def view(j: dict, now: float) -> dict:
     return {"id": j["id"], "kind": "cloud", "name": j["name"], "repo": j["repo"], "provider": p.name if p else None,
             "status": j["status"], "percent": cloud.percent(j, now) if not j["external"] else None,
             "share": j["share"], "external": bool(j["external"]), "step": j["step"], "reason": j["reason"],
-            "error": j["error"], "started": j["started"], "finished": j["finished"], "created": j["created"],
+            "error": j["error"], "started": j["started"], "finished": j["finished"], "created": j["created"], "commit": (j["commit_sha"] or "")[:7],
             "url": j["url"] if (j["url"] or "").startswith("https://") else None, "cancelling": bool(j["cancel"])}
 
 
@@ -601,7 +602,24 @@ def cloud_submit(j: CloudJobIn):
         raise HTTPException(400, "GitHub only allows jobs that build, test or publish the repo itself")
     body = j.model_dump()
     body["name"] = j.name.strip() or f"{j.repo.split('/')[1]}: {j.cmd[:40]}"
+    if j.on_push:
+        try:
+            return {"id": cloud.add_auto(body)}
+        except ProviderError as exc:
+            explain(exc)
     return {"id": cloud.submit(body)}
+
+
+@app.get("/api/cloud/repos", dependencies=[Depends(admin)], tags=["cloud"])
+def cloud_repos():
+    return {"repos": cloud.repo_list()}
+
+
+@app.delete("/api/cloud/on-push/{aid}", dependencies=[Depends(admin)], tags=["cloud"])
+def cloud_auto_off(aid: str):
+    if not db.x("DELETE FROM autos WHERE id=?", (aid,)):
+        raise HTTPException(404, "already off")
+    return {"ok": True}
 
 
 def cloud_job(jid: str) -> dict:
@@ -638,7 +656,7 @@ def cloud_again(jid: str):
     j = cloud_job(jid)
     if j["external"]:
         raise HTTPException(400, "Ratrun didn't start that job, so it can't run it again")
-    return {"id": cloud.submit({**j, "provider": j["want"]})}
+    return {"id": cloud.submit({**j, "provider": j["want"], "auto_id": None})}
 
 
 @app.get("/api/cloud/providers", dependencies=[Depends(admin)], tags=["cloud"])

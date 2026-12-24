@@ -6,6 +6,7 @@ parameters:
   ratrun_command: { type: string, default: "true" }
   ratrun_image: { type: string, default: "ubuntu:24.04" }
   ratrun_minutes: { type: integer, default: 30 }
+  ratrun_commit: { type: string, default: "" }
 jobs:
   ratrun:
     machine: { image: "ubuntu-2404:current" }
@@ -14,6 +15,7 @@ jobs:
       RATRUN_JOB_ID: << pipeline.parameters.ratrun_job >>
       RATRUN_CMD: << pipeline.parameters.ratrun_command >>
       IMAGE: << pipeline.parameters.ratrun_image >>
+      COMMIT: << pipeline.parameters.ratrun_commit >>
       MINUTES: << pipeline.parameters.ratrun_minutes >>
     steps:
       - checkout
@@ -21,6 +23,7 @@ jobs:
           name: Run the job
           no_output_timeout: 60m
           command: |
+            if [ -n "$COMMIT" ]; then git checkout -q "$COMMIT"; fi
             mkdir -p ratrun-out
             timeout "${MINUTES}m" docker run --rm -v "$PWD:/workspace" -w /workspace -e RATRUN_CMD -e RATRUN_JOB_ID \
               -e RATRUN_OUT=/workspace/ratrun-out --entrypoint sh "$IMAGE" -c '

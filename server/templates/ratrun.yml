@@ -8,6 +8,7 @@ on:
       command: { description: Command, required: true, type: string }
       image: { description: Docker image, required: true, type: string }
       minutes: { description: Time limit, required: true, type: string }
+      commit: { description: Commit to build, required: false, type: string, default: "" }
 permissions:
   contents: read
 jobs:
@@ -16,7 +17,7 @@ jobs:
     timeout-minutes: ${{ fromJSON(inputs.minutes) }}
     steps:
       - uses: actions/checkout@v4
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, ref: "${{ inputs.commit }}" }
       - name: Run the job
         env:
           RATRUN_JOB_ID: ${{ inputs.ratrun_job }}

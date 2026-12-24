@@ -12,7 +12,7 @@ ratrun: admin command-line client (runs anywhere; stdlib only).
 
 Free-tier jobs (GitHub, CircleCI, Google Cloud Build):
     ratrun init                                   run inside a repo, then commit and push
-    ratrun run owner/repo "./gradlew assembleDebug" --image IMAGE [--minutes 30] [--batch]
+    ratrun run owner/repo "./gradlew assembleDebug" --image IMAGE [--minutes 30] [--on-push] [--batch]
     ratrun now                ratrun log <id>
 
 Uses RATRUN_SERVER and RATRUN_ADMIN_TOKEN.
@@ -89,6 +89,7 @@ def main():
     r.add_argument("--branch", default="")
     r.add_argument("--minutes", type=int, default=30, help="longest it can run")
     r.add_argument("--provider", default="", choices=["", "github", "circleci", "google"])
+    r.add_argument("--on-push", action="store_true", help="also build every new push to the branch")
     r.add_argument("--batch", action="store_true", help="not building or testing the repo; never sent to GitHub")
     sub.add_parser("now", help="running and waiting jobs")
     sub.add_parser("log").add_argument("id")
@@ -111,7 +112,7 @@ def main():
     elif a.cmd == "run":
         print(call("POST", "/api/cloud/jobs", {
             "repo": a.repo, "cmd": a.command, "name": a.name, "image": a.image, "ref": a.branch,
-            "max_minutes": a.minutes, "provider": a.provider, "batch": a.batch})["id"])
+            "max_minutes": a.minutes, "provider": a.provider, "batch": a.batch, "on_push": a.on_push})["id"])
     elif a.cmd == "now":
         for j in call("GET", "/api/cloud/now")["jobs"]:
             pct = f"{j['percent']}%" if j["percent"] is not None else j["status"]

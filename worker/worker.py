@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Nathan Gentil
 """
-Ratrun worker v0.3. Runs on anything with Python 3.8+ (Linux, macOS, BSD).
+Ratrun worker v0.4. Runs on anything with Python 3.8+ (Linux, macOS, BSD).
 
 Stdlib only, so there's nothing to install. The first target is OpenStick
 4G LTE sticks, so it is built for the worst case, a metered, flaky mobile link:
@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MAX_OUTPUT = 64 * 1024
 LONGPOLL_S = 50
 

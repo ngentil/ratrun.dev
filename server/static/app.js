@@ -88,6 +88,14 @@ const pages = {
     box.addEventListener('input', () => { typed = box.value; clearTimeout(box.t); box.t = setTimeout(async () => { await show(); const n = main.querySelector('input'); n.focus(); n.setSelectionRange(typed.length, typed.length); }, 300); });
     return [box, list];
   },
+  async repos() {
+    const d = await api('GET', '/api/cloud/repos');
+    if (!d.repos.length) return [el('p', { className: 'empty' }, 'Repos show up here after their first job.')];
+    return d.repos.map(r => el('button', { type: 'button', className: 'job', onclick: () => openRepo(r) },
+      el('b', {}, r.repo.split('/')[1] || r.repo), el('span', { className: 'r' }, r.public ? 'Free' : Math.round(r.minutes) + ' min'),
+      el('span', { className: 'soft' }, [r.public == null ? 'Not checked yet' : r.public ? 'Public, runs on GitHub' : 'Private', r.autos.length && 'builds on push'].filter(Boolean).join(' · ')),
+      el('span', { className: 'r ' + (r.autos.some(a => a.error) ? 'failed' : 'soft') }, r.autos.some(a => a.error) ? 'Needs a look' : r.public ? '' : 'this month')));
+  },
   async providers() {
     const d = await api('GET', '/api/cloud/providers');
     return [d.providers.map(card), aiCard(d.ai), settingsCard(d)];
@@ -117,7 +125,6 @@ function card(p) {
         el('li', {}, `Usual wait: ${mins(s.wait_s)}. Usual run: ${mins(s.run_s)}`),
         el('li', {}, `Most memory used: ${s.mem_mb ? Math.round(s.mem_mb) + ' MB' : 'none yet'}`),
         el('li', {}, `Docs read: ${p.pages} pages${p.scan ? `, ${p.scan}` : ''}`)),
-      p.by_repo && Object.keys(p.by_repo).length > 0 && [el('p', {}, 'Minutes by repo'), el('ul', {}, Object.entries(p.by_repo).sort((a, b) => b[1] - a[1]).map(([r, m]) => el('li', {}, `${r}: ${Math.round(m)}`)))],
       p.rules.length > 0 && el('details', {}, el('summary', {}, `Rules found (${p.rules.length})`), el('ul', {}, p.rules.map(r => el('li', {}, r.rule + ' ', link('source', r.url))))),
       el('div', { className: 'row' }, p.state === 'off' || p.state === 'paused' ? btn('Turn on', edit({ on: true })) : btn('Turn off', edit({ on: false })),
         btn('Limit and reset day', () => limits(p)), btn('Reconnect', () => connect(p)),
@@ -176,14 +183,27 @@ function newJob() {
     { name: 'name', label: 'Name', optional: true }, { name: 'image', label: 'Docker image', value: 'ubuntu:24.04' },
     { name: 'ref', label: 'Branch', optional: true }, { name: 'max_minutes', label: 'Longest it can run, in minutes', type: 'number', value: 30, min: 1, max: 360 },
     { name: 'provider', label: 'Provider', options: [['', 'Pick for me'], ['github', 'GitHub'], ['circleci', 'CircleCI'], ['google', 'Google']] },
+    { name: 'on_push', type: 'checkbox', label: 'Build on every push' },
     { name: 'batch', type: 'checkbox', label: "This isn't building or testing the repo (for example, crunching data). GitHub doesn't allow that, so it goes elsewhere." }],
     async v => { await api('POST', '/api/cloud/jobs', { ...v, max_minutes: +v.max_minutes }); tab = 'now'; }, 'Run');
+}
+
+function openRepo(r) {
+  dlg.replaceChildren(el('div', {}, el('h3', {}, r.repo),
+    r.public ? el('p', {}, 'Public, so it runs free on GitHub.')
+      : r.by.length ? [el('p', {}, 'Free minutes used this month:'), el('ul', {}, r.by.map(b => el('li', {}, `${b.provider}: ${Math.round(b.minutes)} min, ${share(b.share)} of its allowance`)))]
+        : el('p', {}, 'No free minutes used this month.'),
+    r.autos.map(a => el('div', { className: 'card' }, el('b', {}, a.name), el('p', { className: 'soft' }, `Builds every push to ${a.branch}`), el('pre', {}, a.cmd),
+      a.error && el('p', { className: 'failed' }, a.error),
+      btn('Stop building on push', e => act(e.target, async () => { await api('DELETE', '/api/cloud/on-push/' + a.id); dlg.close(); show(); })))),
+    el('div', { className: 'row' }, btn('New job for this repo', () => { newJob(); dlg.querySelector('[name=repo]').value = r.repo; }), btn('Close', () => dlg.close()))));
+  dlg.showModal();
 }
 
 async function openJob(j) {
   const [t, cls] = state(j), log = el('pre', { hidden: true }), cloud = j.kind === 'cloud', live = ['queued', 'starting', 'running'].includes(j.status);
   dlg.replaceChildren(el('div', {}, el('h3', {}, j.name), el('p', { className: cls }, t),
-    el('p', { className: 'soft' }, [j.provider, j.repo, live && j.status !== 'queued' && j.step].filter(Boolean).join(' · ')),
+    el('p', { className: 'soft' }, [j.provider, j.repo, j.commit, live && j.status !== 'queued' && j.step].filter(Boolean).join(' · ')),
     j.status === 'queued' && el('p', {}, j.reason || 'Starting soon.'), j.error && el('p', { className: 'failed' }, j.error),
     log, j.url && el('p', {}, link('Open on ' + j.provider, j.url)),
     el('div', { className: 'row' },

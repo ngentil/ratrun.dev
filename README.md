@@ -4,13 +4,13 @@
 
 **Run your builds on whichever provider has free minutes left.** Connect GitHub Actions, CircleCI and Google Cloud Build once. Ratrun tracks what's left on each free plan, sends every job to one with room, and holds jobs back rather than going past the free limit.
 
-> **Status: new and lightly tested.** Version 0.3 passes its tests against simulated providers. It hasn't been proven against real accounts yet, so start with small jobs and check each provider's own usage page.
+> **Status: new and lightly tested.** Version 0.4 passes its tests against simulated providers. It hasn't been proven against real accounts yet, so start with small jobs and check each provider's own usage page.
 
 ## What you see
 
-Two simple lists, **Now** and **History**. Each job shows four things: what it is, which provider has it, how far along it is, and how much of that provider's monthly free allowance it used.
+Push to `main` and your build shows up in **Now**, then moves to **History** when it finishes. Each job shows four things: what it is, which provider has it, how far along it is, and how much of that provider's monthly free allowance it used.
 
-The **Providers** screen shows minutes used and left, the reset date and when you'll run out.
+The **Repos** screen shows how many free minutes each private repo has used this month, split by provider. The **Providers** screen shows minutes used and left, the reset date and when you'll run out.
 
 ## Free allowance
 
@@ -20,14 +20,25 @@ The **Providers** screen shows minutes used and left, the reset date and when yo
 | CircleCI | 30,000 credits, about 3,000 minutes on a medium Linux machine | 60 minutes (set by Ratrun) |
 | Google Cloud Build | 2,500 minutes | 6 hours (set by Ratrun) |
 
-Checked in December 2026. Public repos on GitHub's standard machines are free, so Ratrun sends those there first.
+Checked in December 2026. Public repos are free on GitHub's standard machines, so Ratrun only ever runs them there.
 
-## How it picks
+## Build on every push
+
+Tick **Build on every push** when you make a job. After that, you just push:
+
+1. Ratrun checks GitHub for new commits about once a minute. This uses no build minutes, and your server doesn't need to be reachable from the internet.
+2. **Public repo:** it builds on GitHub, for free.
+3. **Private repo:** it builds on whichever provider has the most room, and the minutes are counted against that repo.
+4. If you push again before it finishes, the older build is stopped to save minutes.
+
+Put `[skip ci]` in a commit message to skip that push. If the repo already has its own workflow that builds on push, turn that off or it'll build twice.
+
+## How it picks (private repos)
 
 1. Skip providers that are paused, can't run a job that long, or aren't allowed to run that kind of job.
 2. Skip any without a recent usage figure.
 3. Skip any that could go past **90%** of the free allowance, assuming this job and every running job use their full time limit.
-4. From what's left, use the one with the biggest share of its allowance still free.
+4. From what's left, use the one that has used the smallest percentage of its allowance. This keeps usage evenly split between providers.
 5. If nothing fits, the job waits, and tapping it shows why.
 
 If a provider reports that it has charged you, Ratrun pauses it and tells you.
@@ -75,7 +86,7 @@ This adds `.github/workflows/ratrun.yml` and `.circleci/config.yml`. Commit and 
 **4. Run something**, from the app's **New job** button or the command line:
 
 ```sh
-ratrun run owner/repo "./gradlew assembleDebug" --image <image with the Android SDK> --minutes 30
+ratrun run owner/repo "./gradlew assembleDebug" --image <image with the Android SDK> --minutes 30 --on-push
 ratrun now
 ratrun log <id>
 ```
@@ -137,7 +148,7 @@ Each one is a class in [`server/providers.py`](server/providers.py) with a few m
 1. Prove all three providers with real accounts
 2. GitLab, Azure Pipelines and Oracle's free server
 3. Bitbucket, Codemagic, AWS CodeBuild and Buildkite, once their free plans and rules are checked
-4. Start jobs on a push or a schedule
+4. Start jobs on a schedule
 5. Let repo jobs fall back to your own machines
 
 ## License

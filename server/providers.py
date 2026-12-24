@@ -194,6 +194,19 @@ class GitHub(Provider):
         except ProviderError:
             return False
 
+    def head(self, cfg, repo, branch, etag="") -> Optional[dict]:
+        """Newest commit on a branch, or None if it hasn't moved. Unchanged answers don't use up GitHub's rate limit."""
+        h = {**self._h(cfg), **({"If-None-Match": etag} if etag else {})}
+        r = self.call("GET", f"{self.api}/repos/{repo}/commits/{quote('heads/' + branch, safe='')}", headers=h,
+                      ok=(200, 304))
+        if r.status_code == 304:
+            return None
+        body = r.json()
+        return {"sha": body["sha"], "message": body["commit"]["message"], "etag": r.headers.get("etag", "")}
+
+    def default_branch(self, cfg, repo) -> str:
+        return self._get(cfg, f"/repos/{repo}")["default_branch"]
+
     def usage(self, cfg, start, end):
         user = cfg["account"]
         # A billing month that doesn't start on the 1st spans two calendar months.
@@ -230,12 +243,15 @@ class GitHub(Provider):
 
     def start(self, cfg, job, ctx):
         repo = job["repo"]
-        ref = job["ref"] or self._get(cfg, f"/repos/{repo}")["default_branch"]
+        ref = job["ref"] or self.default_branch(cfg, repo)
+        inputs = {"ratrun_job": job["id"], "command": job["cmd"], "image": job["image"],
+                  "minutes": str(job["max_minutes"])}
+        if job["commit_sha"]:
+            inputs["commit"] = job["commit_sha"]
         try:
             r = self.call("POST", f"{self.api}/repos/{repo}/actions/workflows/{self.WORKFLOW}/dispatches",
                           headers=self._h(cfg), unconfirmed=True,
-                          json={"ref": ref, "inputs": {"ratrun_job": job["id"], "command": job["cmd"],
-                                                       "image": job["image"], "minutes": str(job["max_minutes"])}})
+                          json={"ref": ref, "inputs": inputs})
         except (QuotaError, Unconfirmed):
             raise
         except ProviderError as exc:
@@ -426,7 +442,7 @@ class CircleCI(Provider):
     def start(self, cfg, job, ctx):
         slug = self._slug(cfg, job["repo"])
         params = {"ratrun_job": job["id"], "ratrun_command": job["cmd"], "ratrun_image": job["image"],
-                  "ratrun_minutes": job["max_minutes"]}
+                  "ratrun_minutes": job["max_minutes"], "ratrun_commit": job["commit_sha"] or ""}
         proj = self._get(cfg, f"/project/{slug}")
         branch = job["ref"] or (proj.get("vcs_info") or {}).get("default_branch") or "main"
         if slug.startswith("circleci/"):
@@ -603,7 +619,8 @@ class GoogleBuild(Provider):
         gh: GitHub = ctx["github"]
         gcfg = ctx["github_cfg"] or {}
         bucket, obj = self._bucket(cfg), f"src/{job['id']}.tar.gz"
-        ref = f"/{quote(job['ref'], safe='')}" if job["ref"] else ""
+        want = job["commit_sha"] or job["ref"]
+        ref = f"/{quote(want, safe='')}" if want else ""
         with tempfile.TemporaryFile() as f:
             try:
                 with self.http.stream("GET", f"{gh.api}/repos/{job['repo']}/tarball{ref}", headers=gh._h(gcfg)) as r:
