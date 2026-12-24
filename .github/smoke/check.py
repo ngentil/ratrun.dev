@@ -27,12 +27,20 @@ box = next(n for n in nodes() if n.get("class") == "android.widget.EditText"); t
 adb("shell", "input", "text", sys.argv[1]); shot("2-code"); adb("shell", "input", "keyevent", "66")
 find("Connect a provider"); shot("3-now")
 tap(find("Providers")); find("GitHub"); shot("4-providers")
-tap(find("New job")); find("Command"); adb("shell", "input", "keyevent", "4"); time.sleep(2)
-assert not any(n.get("text") == "Command" for n in nodes()), "back should close the form"
+tap(find("New job")); find("Command"); time.sleep(2)
+keyboard = "mInputShown=true" in adb("shell", "dumpsys", "input_method"); shot("5-form")
+form = lambda: any(n.get("text") == "Command" for n in nodes())
+if keyboard:                                       # as in any app, the first back only closes the keyboard
+    adb("shell", "input", "keyevent", "4"); time.sleep(2)
+    print("SMOKE: keyboard was open; form still open after one back:", form())
+if form(): adb("shell", "input", "keyevent", "4"); time.sleep(2)
+assert not form(), f"back should close the form (keyboard open first: {keyboard})"
+find("GitHub"); print("SMOKE: back closed the form and stayed on Providers")
+adb("shell", "input", "keyevent", "4"); find("Connect a provider"); print("SMOKE: back went to Now")
 adb("shell", "am", "force-stop", "dev.ratrun"); adb("shell", "am", "start", "-W", "-n", "dev.ratrun/.MainActivity")
 find("Connect a provider"); print("SMOKE: still signed in after a restart")
 subprocess.run(["sudo", "systemctl", "stop", "ratrun-server"]); adb("shell", "am", "force-stop", "dev.ratrun")
-adb("shell", "am", "start", "-W", "-n", "dev.ratrun/.MainActivity"); find("Can't reach Ratrun"); shot("5-offline")
+adb("shell", "am", "start", "-W", "-n", "dev.ratrun/.MainActivity"); find("Can't reach Ratrun"); shot("6-offline")
 crash = adb("logcat", "-d", "-b", "crash")
 if "dev.ratrun" in crash: sys.exit(crash[:3000])
 print("SMOKE: PASSED")
