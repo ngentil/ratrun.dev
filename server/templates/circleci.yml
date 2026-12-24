@@ -1,0 +1,36 @@
+# Lets Ratrun start jobs in this repo. Put it at .circleci/config.yml.
+# Ordinary pushes don't match the `when` below, so they use no credits.
+version: 2.1
+parameters:
+  ratrun_job: { type: string, default: "" }
+  ratrun_command: { type: string, default: "true" }
+  ratrun_image: { type: string, default: "ubuntu:24.04" }
+  ratrun_minutes: { type: integer, default: 30 }
+jobs:
+  ratrun:
+    machine: { image: "ubuntu-2404:current" }
+    resource_class: medium
+    environment:
+      RATRUN_JOB_ID: << pipeline.parameters.ratrun_job >>
+      RATRUN_CMD: << pipeline.parameters.ratrun_command >>
+      IMAGE: << pipeline.parameters.ratrun_image >>
+      MINUTES: << pipeline.parameters.ratrun_minutes >>
+    steps:
+      - checkout
+      - run:
+          name: Run the job
+          no_output_timeout: 60m
+          command: |
+            mkdir -p ratrun-out
+            timeout "${MINUTES}m" docker run --rm -v "$PWD:/workspace" -w /workspace -e RATRUN_CMD -e RATRUN_JOB_ID \
+              -e RATRUN_OUT=/workspace/ratrun-out --entrypoint sh "$IMAGE" -c '
+                sh -c "$RATRUN_CMD"; rc=$?
+                m=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)
+                c=$(sed -n "s/^usage_usec //p" /sys/fs/cgroup/cpu.stat 2>/dev/null)
+                echo "ratrun-stats mem=${m:-0} cpu_us=${c:-0}"
+                exit $rc'
+      - store_artifacts: { path: ratrun-out }
+workflows:
+  ratrun:
+    when: << pipeline.parameters.ratrun_job >>
+    jobs: [ratrun]

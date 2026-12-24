@@ -10,6 +10,11 @@ ratrun: admin command-line client (runs anywhere; stdlib only).
     ratrun status             ratrun quote --hours 168 --cpu 3600
     ratrun worker add <name>  ratrun worker rm <name>
 
+Free-tier jobs (GitHub, CircleCI, Google Cloud Build):
+    ratrun init                                   run inside a repo, then commit and push
+    ratrun run owner/repo "./gradlew assembleDebug" --image IMAGE [--minutes 30] [--batch]
+    ratrun now                ratrun log <id>
+
 Uses RATRUN_SERVER and RATRUN_ADMIN_TOKEN.
 """
 import argparse
@@ -75,9 +80,47 @@ def main():
     w = sub.add_parser("worker", help="manage sticks")
     w.add_argument("action", choices=["add", "rm"])
     w.add_argument("name")
+    sub.add_parser("init", help="add the files that let providers run Ratrun jobs in this repo")
+    r = sub.add_parser("run", help="run a repo job on a provider with free allowance")
+    r.add_argument("repo")
+    r.add_argument("command")
+    r.add_argument("--name", default="")
+    r.add_argument("--image", default="ubuntu:24.04")
+    r.add_argument("--branch", default="")
+    r.add_argument("--minutes", type=int, default=30, help="longest it can run")
+    r.add_argument("--provider", default="", choices=["", "github", "circleci", "google"])
+    r.add_argument("--batch", action="store_true", help="not building or testing the repo; never sent to GitHub")
+    sub.add_parser("now", help="running and waiting jobs")
+    sub.add_parser("log").add_argument("id")
     a = ap.parse_args()
 
-    if a.cmd == "submit":
+    if a.cmd == "init":
+        if not os.path.isdir(".git"):
+            sys.exit("run this in the top folder of a git repo")
+        for name, path in (("ratrun.yml", ".github/workflows/ratrun.yml"), ("circleci.yml", ".circleci/config.yml")):
+            if os.path.exists(path):
+                print(f"skipped {path}: it already exists")
+                continue
+            with urllib.request.urlopen(f"{SERVER}/templates/{name}", timeout=30) as res:
+                text = res.read()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(text)
+            print("wrote", path)
+        print("Now commit and push them to the default branch.")
+    elif a.cmd == "run":
+        print(call("POST", "/api/cloud/jobs", {
+            "repo": a.repo, "cmd": a.command, "name": a.name, "image": a.image, "ref": a.branch,
+            "max_minutes": a.minutes, "provider": a.provider, "batch": a.batch})["id"])
+    elif a.cmd == "now":
+        for j in call("GET", "/api/cloud/now")["jobs"]:
+            pct = f"{j['percent']}%" if j["percent"] is not None else j["status"]
+            used = "" if j["share"] is None else f"{j['share'] * 100:.1f}% used"
+            print(f"{j['id']}  {pct:<9} {j['provider'] or '-':<12} {used:<11} {j['name']}"
+                  + (f"  ({j['reason']})" if j["status"] == "queued" and j["reason"] else ""))
+    elif a.cmd == "log":
+        print(call("GET", f"/api/cloud/jobs/{a.id}/log")["log"])
+    elif a.cmd == "submit":
         r = call("POST", "/api/jobs", {"cmd": a.command, "deadline_hours": a.hours, "timeout_s": a.timeout,
                                        "est_cpu_s": a.cpu, "tags": a.tags, "count": a.count,
                                        "max_attempts": a.attempts})

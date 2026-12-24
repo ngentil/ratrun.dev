@@ -2,107 +2,143 @@
 
 **[ratrun.dev](https://ratrun.dev)**
 
-Deadline-priced background compute on whatever hardware you've got. Every job has a deadline, and the longer you can wait, the cheaper it is. The scheduler always runs the job due soonest.
+**Run your builds on whichever provider has free minutes left.** Connect GitHub Actions, CircleCI and Google Cloud Build once. Ratrun tracks what's left on each free plan, sends every job to one with room, and holds jobs back rather than going past the free limit.
 
-- **Scheduler:** any x86-64 box. FastAPI + uvicorn + SQLite, with OpenAPI docs at `/docs`.
-- **Fleet:** anything that runs Python 3.8+. The worker is one stdlib-only file, so there's nothing to install. The first target is OpenStick 4G LTE sticks, so the defaults assume the hardest case: tiny RAM and a metered, flaky link.
+> **Status: new and lightly tested.** Version 0.3 passes its tests against simulated providers. It hasn't been proven against real accounts yet, so start with small jobs and check each provider's own usage page.
 
-## Supported hardware
+## What you see
 
-| Hardware | Status |
-|---|---|
-| OpenStick 4G LTE sticks (MSM8916, Debian) | Primary target. LTE signal and data metering via ModemManager |
-| Linux SBCs: Raspberry Pi, Orange Pi, old TV boxes | Should work as-is |
-| Old x86 laptops, mini PCs, servers | Should work as-is; raise `RATRUN_SLOTS` |
-| macOS / BSD | Should work; RAM and temperature stats show as blank |
-| Android phones via Termux | Untested, likely works |
-| Windows | Not yet (the worker uses POSIX process groups) |
+Two simple lists, **Now** and **History**. Each job shows four things: what it is, which provider has it, how far along it is, and how much of that provider's monthly free allowance it used.
 
-Machines without a modem skip the LTE fields. Data cost only matters on metered links, so wired or Wi-Fi boxes can use a shorter `RATRUN_HEARTBEAT` without worry.
+The **Providers** screen shows minutes used and left, the reset date and when you'll run out.
 
-```
-  you / AI agent ──admin token──▶  scheduler (x86)  ◀──── long-poll lease ────  stick (4G, CGNAT)
-                                   SQLite · dashboard     heartbeat 60 s, gzip   × N
-```
+## Free allowance
 
-## Built for 4G
-
-| Problem on LTE | What Ratrun does |
-|---|---|
-| Sticks sit behind carrier NAT | Sticks always dial out; the server never connects in |
-| Data costs money | Long-poll leasing: an idle stick makes ~1 request a minute, not one every few seconds. Heartbeats and results are gzipped |
-| Links drop silently | A dropped long-poll can't take a job. If a lease reply gets lost, the heartbeat spots it and the job is requeued within ~90 s |
-| Sticks vanish for minutes | A worker is only declared dead after 5 min of silence. Results are retried for up to 30 min |
-| Cancelling a running job | The next heartbeat reply tells the stick to kill it |
-| Knowing what each stick costs | Each heartbeat reports LTE signal, network type, operator and rx/tx counters. Each job records the bytes it moved |
-
-A rough idle cost is ~100 MB/month per stick, mostly HTTP and TCP overhead. Setting `RATRUN_HEARTBEAT=300` roughly halves it.
-
-## Getting the sticks to the scheduler
-
-The scheduler needs an address the sticks can reach. Easiest is **Tailscale on every stick and on the scheduler**: it works through CGNAT and encrypts the traffic. Then use `http://100.x.y.z:8700` as the server URL. The alternative is a Cloudflare Tunnel with an `https://` URL.
-
-## Setup
-
-**Scheduler:**
-```sh
-sudo ./install.sh server              # prints the admin token
-export RATRUN_SERVER=http://127.0.0.1:8700 RATRUN_ADMIN_TOKEN=<token>
-ratrun worker add stick01            # prints that stick's token, shown once
-```
-
-**Each stick** (copy this folder over first):
-```sh
-sudo ./install.sh worker http://100.x.y.z:8700 rrw_xxxxx
-```
-
-To run the scheduler in Docker instead: `docker build -t ratrun . && docker run -d -p 8700:8700 -v ratrun:/data -e RATRUN_ADMIN_TOKEN=... ratrun`
-
-## Using it
-
-```sh
-ratrun submit 'python3 /opt/jobs/ocr.py --job $RATRUN_JOB_ID' --count 200 --hours 168 --timeout 1800 --tags plates
-ratrun status                 # fleet: load, temp, LTE signal, data used
-ratrun ls --tag plates
-ratrun show <id>              # full output
-ratrun cancel <id>            # running jobs get killed on the stick
-ratrun quote --hours 168 --cpu 3600
-ratrun worker add|rm <name>
-```
-
-Dashboard (works on a phone): `http://<scheduler>:8700/?token=<admin token>`
-
-A job is a shell command. It runs in a fresh temp dir, at the lowest CPU/IO priority, and gets these environment variables: `RATRUN_JOB_ID`, `RATRUN_WORKER`, `RATRUN_DEADLINE`, `RATRUN_TAGS`. The stick's own token is stripped from the job's environment. Jobs fetch their own input and push their own output (e.g. Supabase). Only the last 64 KB of stdout/stderr is kept.
-
-## Tokens
-
-- **Admin token:** submit, cancel, list, add and remove workers, dashboard.
-- **Worker tokens:** one per stick, stored hashed. They can only lease, heartbeat and report. A stolen stick can't submit jobs to the rest of the fleet, and `ratrun worker rm` cuts it off immediately.
-
-## Settings (server env)
-
-| Var | Default | |
+| Provider | Free each month (private repos) | Longest job |
 |---|---|---|
-| `RATRUN_ADMIN_TOKEN` | – | required in production |
-| `RATRUN_DB` | `ratrun.db` | SQLite path |
-| `RATRUN_WORKER_STALE` | 300 | seconds of silence before a stick's jobs are requeued |
-| `RATRUN_LEASE_GRACE` | 120 | seconds past a job's timeout before its lease expires |
-| `RATRUN_GHOST_AFTER` | 90 | requeue a lease the stick says it never got |
-| `RATRUN_BASE_RATE` | 1.0 | credits per estimated CPU-hour at the day tier |
+| GitHub Actions | About 2,000 Linux minutes (3,000 on Pro) | 6 hours |
+| CircleCI | 30,000 credits, about 3,000 minutes on a medium Linux machine | 60 minutes (set by Ratrun) |
+| Google Cloud Build | 2,500 minutes | 6 hours (set by Ratrun) |
 
-**Worker env:** `RATRUN_SERVER`, `RATRUN_WORKER_TOKEN`, `RATRUN_SLOTS` (1), `RATRUN_HEARTBEAT` (60), `RATRUN_MAX_TEMP` (75 °C), `RATRUN_NET_IFACES` (e.g. `wwan0`; defaults to everything except lo and tailscale).
+Checked in December 2026. Public repos on GitHub's standard machines are free, so Ratrun sends those there first.
+
+## How it picks
+
+1. Skip providers that are paused, can't run a job that long, or aren't allowed to run that kind of job.
+2. Skip any without a recent usage figure.
+3. Skip any that could go past **90%** of the free allowance, assuming this job and every running job use their full time limit.
+4. From what's left, use the one with the biggest share of its allowance still free.
+5. If nothing fits, the job waits, and tapping it shows why.
+
+If a provider reports that it has charged you, Ratrun pauses it and tells you.
+
+## Watching for rule changes
+
+Once a day, Ratrun reads each provider's pricing, limits, terms and docs pages. If you connect your own AI (Claude, OpenAI, Gemini, or anything that uses the OpenAI format, such as Ollama), it works out what a change means for you.
+
+| Change | What happens |
+|---|---|
+| Just wording | Logged, nothing else |
+| Lower free limit | Used straight away, and you're told |
+| Higher free limit | Waits for you to approve it |
+| Your use is restricted | Provider paused until you decide |
+| Unclear, or no AI connected | Pricing and terms pages pause the provider and ask you |
+| Page unreadable for 7 days | Provider paused until you decide |
+
+- Every verdict needs an exact quote, and plain code checks that the quote is really on the page.
+- Anything that looks serious gets a second check by a stronger model. If the two disagree, it asks you.
+- The AI can only tighten limits. Only you can loosen them.
+- AI spending has a monthly budget, $2 unless you change it. Costs are estimates.
+- It can still get legal wording wrong. It isn't legal advice.
+
+## Set it up
+
+**1. Start the server** on any x86-64 Linux box:
+
+```sh
+sudo ./install.sh server              # prints your admin token
+```
+
+Open `http://<that box>:8700` and sign in with the token. Keep it on a private network such as Tailscale, or put HTTPS in front of it.
+
+**2. Connect providers.** On the Providers screen, tap **Connect**. Each one lists exactly what to tick.
+
+**3. Add Ratrun to a repo.** In the repo's folder:
+
+```sh
+export RATRUN_SERVER=http://<that box>:8700 RATRUN_ADMIN_TOKEN=<token>
+ratrun init
+```
+
+This adds `.github/workflows/ratrun.yml` and `.circleci/config.yml`. Commit and push them to the default branch. Google needs neither file. If the repo already has a CircleCI config, `init` leaves it alone, and you'll need to merge in [the template](server/templates/circleci.yml).
+
+**4. Run something**, from the app's **New job** button or the command line:
+
+```sh
+ratrun run owner/repo "./gradlew assembleDebug" --image <image with the Android SDK> --minutes 30
+ratrun now
+ratrun log <id>
+```
+
+Commands can be up to 500 characters, so put longer ones in a script in your repo. Files saved to `$RATRUN_OUT` are kept for a week or more: as artifacts on GitHub and CircleCI, or in a `<project>-ratrun` storage bucket on Google.
+
+## Know before you connect
+
+- **One free account per provider.** CircleCI's rules ban free users from having more than one organisation, and spreading over extra accounts can get you banned elsewhere too.
+- **GitHub only allows jobs that build, test, deploy or publish the repo's own software.** Tick "This isn't building or testing the repo" (or use `--batch`) for anything else, and Ratrun won't send it to GitHub.
+- **Don't resell free minutes.** Keep these jobs to your own projects.
+- **Google charges you past the free minutes.** They cover your whole billing account, but Ratrun only sees one project and its global builds. Don't build elsewhere on the same account. Storing code and files can also cost a little if you go past Google's free storage.
+- **CircleCI's usage report is up to a day behind.** Ratrun adds its own count on top, but jobs you start elsewhere show up late.
+- **CircleCI tokens can't be limited** to certain repos or actions.
+- **Each provider sees the code it builds.** Ratrun doesn't pass secrets to jobs, so keep signing keys out of them.
+
+## Phone alerts and emails
+
+Add an [ntfy](https://ntfy.sh) topic on the Providers screen to get an alert when a job fails or gets stuck, or when a provider changes its rules. Anyone who knows the topic name can read the alerts, so make it long and random.
+
+Some changes are only announced by email. Paste one in with **Check an email**, or forward them automatically by sending the raw message to `POST /api/cloud/email` with `RATRUN_EMAIL_TOKEN` as the bearer token. Emails can be faked, so they only ever warn you. They never pause a provider.
+
+## Your own machines
+
+Ratrun also runs jobs on hardware you own. This is the original part of the project, built for tiny 4G LTE sticks. It runs plain shell commands on anything with Python 3.8+, always taking the job due soonest.
+
+```sh
+ratrun worker add box1                                      # prints that machine's token, once
+sudo ./install.sh worker http://<server>:8700 rrw_xxxxx     # on the machine itself
+ratrun submit 'python3 job.py' --hours 168 --count 50       # finish within a week
+ratrun status
+```
+
+These jobs show up in Now and History too, with machine details at `/fleet`. For now the two kinds of job are separate: repo jobs don't fall back to your own machines.
+
+Workers dial out, so they work behind mobile networks, use little data when idle, and recover if the link drops. Each has its own token, which can't submit jobs. A job runs as an ordinary command with no sandbox, so only run code you trust.
+
+## Settings (server)
+
+| Variable | Default | |
+|---|---|---|
+| `RATRUN_ADMIN_TOKEN` | none | Needed before any keys can be saved |
+| `RATRUN_DB` | `ratrun.db` | Database path |
+| `RATRUN_SECRET_KEY` | a `.key` file beside the database | Encrypts saved keys. Back it up separately from the database |
+| `RATRUN_EMAIL_TOKEN` | none | Turns on email forwarding |
+| `RATRUN_WORKER_STALE` | 300 | Seconds of silence before a machine's jobs are requeued |
+| `RATRUN_LEASE_GRACE` | 120 | Seconds past a job's time limit before it's requeued |
+| `RATRUN_GHOST_AFTER` | 90 | Seconds before a job that a machine never received is requeued |
+| `RATRUN_BASE_RATE` | 1.0 | Credits per CPU-hour, for the price estimate on your own machines |
+
+**Worker:** `RATRUN_SERVER`, `RATRUN_WORKER_TOKEN`, `RATRUN_SLOTS` (1), `RATRUN_HEARTBEAT` (60), `RATRUN_MAX_TEMP` (75 °C), `RATRUN_NET_IFACES`.
+
+## Adding a provider
+
+Each one is a class in [`server/providers.py`](server/providers.py) with a few methods: check, usage, start, poll, cancel and log. Tests run with `pip install -r server/requirements.txt pytest pyyaml && pytest`.
 
 ## Roadmap
 
-1. ✅ v0.1: queue, deadlines, leases, dashboard
-2. ✅ v0.2: x86 FastAPI scheduler, 4G-aware fleet, per-stick tokens, cancel-kill, ghost-lease recovery, data metering
-3. Capability matching: workers advertise arch, RAM, cores, GPU and network type (LTE/wired), and jobs can require them, e.g. `--needs ram>=2048,net=wired`. This is the key step for mixed fleets
-4. Job files: the scheduler stores inputs/outputs, so sticks stop needing their own Supabase credentials
-5. Feasibility check on submit: "can the fleet actually hit this deadline?"
-6. MCP server so AI agents can quote, submit and collect results
-7. Sandboxed jobs + customer API keys + credit ledger, needed before anyone else's code runs
-8. Data-cost-aware scheduling: send heavy-download jobs to sticks with strong signal or cheap data
-9. Hosted control plane (the paid tier)
+1. Prove all three providers with real accounts
+2. GitLab, Azure Pipelines and Oracle's free server
+3. Bitbucket, Codemagic, AWS CodeBuild and Buildkite, once their free plans and rules are checked
+4. Start jobs on a push or a schedule
+5. Let repo jobs fall back to your own machines
 
 ## License
 

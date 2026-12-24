@@ -1,0 +1,36 @@
+# Lets Ratrun start jobs in this repo. Put it at .github/workflows/ratrun.yml on the default branch.
+name: Ratrun
+run-name: Ratrun ${{ inputs.ratrun_job }}
+on:
+  workflow_dispatch:
+    inputs:
+      ratrun_job: { description: Ratrun job ID, required: true, type: string }
+      command: { description: Command, required: true, type: string }
+      image: { description: Docker image, required: true, type: string }
+      minutes: { description: Time limit, required: true, type: string }
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(inputs.minutes) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Run the job
+        env:
+          RATRUN_JOB_ID: ${{ inputs.ratrun_job }}
+          RATRUN_CMD: ${{ inputs.command }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          mkdir -p ratrun-out
+          docker run --rm -v "$PWD:/workspace" -w /workspace -e RATRUN_CMD -e RATRUN_JOB_ID \
+            -e RATRUN_OUT=/workspace/ratrun-out --entrypoint sh "$IMAGE" -c '
+              sh -c "$RATRUN_CMD"; rc=$?
+              m=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)
+              c=$(sed -n "s/^usage_usec //p" /sys/fs/cgroup/cpu.stat 2>/dev/null)
+              echo "ratrun-stats mem=${m:-0} cpu_us=${c:-0}"
+              exit $rc'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: ratrun-out, path: ratrun-out/, if-no-files-found: ignore, retention-days: 7 }
